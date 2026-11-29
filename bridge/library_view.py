@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from agents.markdown_writer import note_revision
+from agents.markdown_writer import note_revision, read_note
 from bridge.capture_view import build_capture_view, read_capture_note, read_capture_note_snapshot
 from bridge.folder_store import normalize_folder, visible_folders
 
@@ -78,6 +78,28 @@ def capture_library_item(
         or "未命名"
     )
     summary = str(data.get("summary") or "").strip()
+    raw_path_str = str(data.get("raw_path") or "")
+    raw_body = ""
+    polished_raw_text = ""
+    if full and raw_path_str:
+        try:
+            raw_note = read_note(Path(vault_path).expanduser(), raw_path_str)
+            if raw_note is not None:
+                _raw_fm, raw_body = raw_note
+        except Exception:
+            raw_body = ""
+    if full and conn is not None and capture_id:
+        try:
+            draft_row = conn.execute(
+                "SELECT capture_intent FROM capture_drafts WHERE committed_capture_id = ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (capture_id,),
+            ).fetchone()
+            if draft_row and draft_row["capture_intent"]:
+                intent_obj = _json_dict(draft_row["capture_intent"])
+                polished_raw_text = str(intent_obj.get("polished_raw_text") or "").strip()
+        except Exception:
+            polished_raw_text = ""
     return {
         "id": capture_id,
         "kind": "capture",
@@ -85,6 +107,8 @@ def capture_library_item(
         "summary": summary,
         "preview": clip_text(summary or body),
         "body": body if full else "",
+        "raw_text": raw_body if full else "",
+        "polished_raw_text": polished_raw_text if full else "",
         "folder_path": normalize_folder(data.get("folder_path")),
         "tags": list(data.get("tags") or []),
         "source": str(data.get("source") or ""),
@@ -135,6 +159,10 @@ def draft_library_item(
         "summary": summary,
         "preview": clip_text(summary or body),
         "body": body if full else "",
+        "raw_text": raw_text if full else "",
+        "polished_raw_text": str(capture_intent.get("polished_raw_text") or "").strip() if full else "",
+        "fidelity_polished": bool(capture_intent.get("fidelity_polished")),
+        "draft_text": draft_text if full else "",
         "folder_path": normalize_folder(capture_intent.get("folder_path")),
         "tags": list(draft.get("tags") or []),
         "source": str(draft.get("source") or ""),
@@ -690,9 +718,11 @@ def _library_sort_key(item: dict) -> tuple[str, str]:
 
 
 def _library_search_haystack(item: dict) -> str:
-    return "\n".join(
-        str(item.get(key) or "") for key in ("title", "summary", "body", "preview")
-    ).lower()
+    parts = [str(item.get(key) or "") for key in ("title", "summary", "body", "preview")]
+    raw_tags = item.get("tags")
+    if isinstance(raw_tags, list):
+        parts.append(" ".join(str(tag) for tag in raw_tags if tag))
+    return "\n".join(parts).lower()
 
 
 def open_draft_rows(conn) -> list[dict]:
@@ -749,7 +779,9 @@ def _garden_card_counts(conn) -> dict[str, int]:
     if not conn:
         return counts
     try:
-        rows = conn.execute("SELECT capture_ids FROM garden_cards").fetchall()
+        rows = conn.execute(
+            "SELECT capture_ids FROM garden_cards WHERE COALESCE(status, '') != 'archived'"
+        ).fetchall()
     except Exception:  # noqa: BLE001 - optional table
         return counts
     for row in rows:
@@ -765,7 +797,7 @@ def _garden_card_count(conn, capture_id: str) -> int:
         return 0
     try:
         rows = conn.execute(
-            "SELECT capture_ids FROM garden_cards WHERE capture_ids LIKE ?",
+            "SELECT capture_ids FROM garden_cards WHERE capture_ids LIKE ? AND COALESCE(status, '') != 'archived'",
             (f"%{capture_id}%",),
         ).fetchall()
     except Exception:  # noqa: BLE001 - advisory metadata

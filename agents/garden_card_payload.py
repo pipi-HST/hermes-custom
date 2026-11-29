@@ -74,6 +74,10 @@ def normalize_garden_payload(
         "action_items": _dedupe_texts(payload.get("action_items")),
         "related_card_ids": related_card_ids,
         "source_ids": source_ids,
+        "tags": _dedupe_texts(
+            [str(t).strip().lstrip("#") for t in (payload.get("tags") or []) if str(t).strip().lstrip("#")]
+        ),
+        "tags_customized": bool(payload.get("tags_customized")),
     }
 
 

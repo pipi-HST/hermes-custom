@@ -33,6 +33,8 @@ CAPTURE_MAX_SCAN_ROWS = 20_000
 class UpdateCaptureRequest(BaseModel):
     body: str = ""
     title: str = ""
+    summary: Optional[str] = None
+    tags: Optional[list[str]] = None
     folder_path: Optional[str] = None
     expected_revision: str | None = None
 
@@ -111,6 +113,8 @@ def create_capture_router(
             capture_id,
             body=body.body,
             title=body.title,
+            summary=body.summary,
+            tags=body.tags,
             folder_path=body.folder_path,
             expected_revision=body.expected_revision,
             background_tasks=background_tasks,
@@ -229,6 +233,8 @@ def apply_capture_update(
     *,
     body: str = "",
     title: str = "",
+    summary: str | None = None,
+    tags: list[str] | None = None,
     folder_path: str | None = None,
     expected_revision: str | None = None,
     background_tasks: BackgroundTasks | None = None,
@@ -258,7 +264,22 @@ def apply_capture_update(
             frontmatter["title"] = title.strip()
             frontmatter["title_source"] = "user"
         if folder_path is not None:
-            frontmatter["folder_path"] = folder_path.strip() or "Inbox"
+            cleaned_folder = folder_path.strip()
+            if cleaned_folder and cleaned_folder != "Inbox":
+                frontmatter["folder_path"] = cleaned_folder
+            elif not frontmatter.get("folder_path"):
+                frontmatter["folder_path"] = cleaned_folder or "Inbox"
+        if summary is not None:
+            frontmatter["summary"] = summary.strip()
+        if tags is not None:
+            cleaned_tags: list[str] = []
+            seen_tags: set[str] = set()
+            for raw_tag in tags:
+                tag = str(raw_tag or "").strip().lstrip("#")
+                if tag and tag not in seen_tags:
+                    seen_tags.add(tag)
+                    cleaned_tags.append(tag)
+            frontmatter["tags"] = cleaned_tags
         frontmatter["word_count"] = len(updated_body)
 
         content = _render_markdown(frontmatter, updated_body)
@@ -284,6 +305,13 @@ def apply_capture_update(
             new_value="updated via capture API",
             source="api",
         )
+        _sync_capture_search_and_metadata(
+            repo.conn,
+            capture_id,
+            file_path,
+            frontmatter,
+            updated_body,
+        )
         saved_item = build_capture_view(repo.get_by_id(capture_id) or item, frontmatter, updated_body)
         saved_item["note_revision"] = note_revision(content)
     # Library maintenance calls an LLM with a 120s timeout. Keep it off the
@@ -303,6 +331,44 @@ def apply_capture_update(
         "library_postprocess": {"status": "queued"},
         "item": _strip_binary(saved_item),
     }
+
+
+def _sync_capture_search_and_metadata(
+    conn,
+    capture_id: str,
+    file_path: str,
+    frontmatter: dict[str, Any],
+    body: str,
+) -> None:
+    """Synchronously mirror edited frontmatter (tags/summary/title/folder) into DB metadata and FTS."""
+    try:
+        from db.metadata_repo import CaptureMetadataRepo
+
+        CaptureMetadataRepo(conn).sync_frontmatter_metadata(capture_id, frontmatter)
+    except Exception:
+        logging.getLogger(__name__).warning("capture_metadata sync failed for %s", capture_id, exc_info=True)
+    try:
+        from agents.capture_indexer import build_identity_index
+        from db.embedding_repo import CaptureEmbeddingRepo
+
+        index_item = build_identity_index(capture_id, file_path, frontmatter, body)
+        existing_row = conn.execute(
+            "SELECT embedding FROM capture_embeddings WHERE capture_id = ? AND kind = 'identity' AND section_id = ''",
+            (capture_id,),
+        ).fetchone()
+        existing_embedding = existing_row["embedding"] if existing_row else None
+        CaptureEmbeddingRepo(conn).upsert(
+            capture_id=index_item.capture_id,
+            kind=index_item.kind,
+            section_id=index_item.section_id,
+            section_title=index_item.section_title,
+            index_text=index_item.index_text,
+            embedding=existing_embedding,
+            source_hash=index_item.source_hash,
+            file_path=index_item.file_path,
+        )
+    except Exception:
+        logging.getLogger(__name__).warning("capture FTS/identity sync failed for %s", capture_id, exc_info=True)
 
 
 def _strip_binary(d: dict) -> dict:

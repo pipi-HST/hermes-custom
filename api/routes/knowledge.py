@@ -33,6 +33,7 @@ _DELETABLE_CAPTURE_TABLES = (
 
 class PermanentDeleteRequest(BaseModel):
     confirmation_token: str = Field(default="", max_length=200)
+    detach_references: bool = False
 
 
 class AnswerDraftRequest(BaseModel):
@@ -215,8 +216,9 @@ def create_knowledge_router(
             row = capture_repo.get_by_id(item_id)
             if row is None:
                 raise HTTPException(status_code=404, detail="not found")
+            detach = bool(body.detach_references) if body else False
             references = _garden_card_references(conn, item_id)
-            if references:
+            if references and not detach:
                 raise HTTPException(
                     status_code=409,
                     detail={"code": "referenced", "message": "capture is referenced by knowledge cards", "references": references},
@@ -489,17 +491,17 @@ def _delete_object_id(kind: str, item_id: str) -> str:
 
 
 def _garden_card_references(conn, capture_id: str) -> list[str]:
-    """Return garden card ids that reference the capture (safety gate)."""
+    """Return active (non-archived) garden card ids that reference the capture."""
     try:
         rows = conn.execute(
             """SELECT gc.id FROM garden_cards gc, json_each(gc.capture_ids) je
-               WHERE je.value = ?""",
+               WHERE je.value = ? AND COALESCE(gc.status, '') != 'archived'""",
             (capture_id,),
         ).fetchall()
         return [str(row["id"]) for row in rows]
     except Exception:
         rows = conn.execute(
-            "SELECT id FROM garden_cards WHERE capture_ids LIKE ?",
+            "SELECT id FROM garden_cards WHERE capture_ids LIKE ? AND COALESCE(status, '') != 'archived'",
             (f'%"{capture_id}"%',),
         ).fetchall()
         return [str(row["id"]) for row in rows]
@@ -553,6 +555,7 @@ def _delete_capture_dependents(conn, capture_id: str) -> None:
         (capture_id, capture_id),
     )
     _remove_capture_from_pending_questions(conn, capture_id)
+    _unlink_capture_from_garden_tables(conn, capture_id)
     from db.embedding_repo import delete_fts_for_capture
 
     delete_fts_for_capture(conn, capture_id)
@@ -582,6 +585,48 @@ def _delete_capture_dependents(conn, capture_id: str) -> None:
         )
     elif "capture_id" in review_columns:
         conn.execute("DELETE FROM review_items WHERE capture_id = ?", (capture_id,))
+
+
+def _unlink_capture_from_garden_tables(conn, capture_id: str) -> None:
+    """Detach capture_id from garden_cards and garden_drafts while preserving the cards themselves."""
+    for table in ("garden_cards", "garden_drafts"):
+        try:
+            rows = conn.execute(
+                f"SELECT id, capture_ids, payload_json FROM {table} WHERE capture_ids LIKE ? OR payload_json LIKE ?",
+                (f"%{capture_id}%", f"%{capture_id}%"),
+            ).fetchall()
+        except Exception:
+            continue
+        for row in rows:
+            try:
+                ids = json.loads(row["capture_ids"] or "[]")
+                if not isinstance(ids, list):
+                    ids = []
+            except Exception:
+                ids = []
+            new_ids = [item for item in ids if str(item) != capture_id]
+
+            payload_changed = False
+            raw_payload = row["payload_json"]
+            new_payload_json = raw_payload
+            try:
+                payload = json.loads(raw_payload or "{}")
+                if isinstance(payload, dict):
+                    for key in ("source_ids", "capture_ids"):
+                        val = payload.get(key)
+                        if isinstance(val, list) and any(str(x) == capture_id for x in val):
+                            payload[key] = [x for x in val if str(x) != capture_id]
+                            payload_changed = True
+                    if payload_changed:
+                        new_payload_json = json.dumps(payload, ensure_ascii=False)
+            except Exception:
+                pass
+
+            if new_ids != ids or payload_changed:
+                conn.execute(
+                    f"UPDATE {table} SET capture_ids = ?, payload_json = ? WHERE id = ?",
+                    (json.dumps(new_ids, ensure_ascii=False), new_payload_json, row["id"]),
+                )
 
 
 def _remove_capture_from_pending_questions(conn, capture_id: str) -> None:

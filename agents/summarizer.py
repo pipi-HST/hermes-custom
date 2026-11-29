@@ -102,15 +102,56 @@ class Summarizer:
         self.base_url = base_url or "https://api.deepseek.com"
         self.seed_tags = SEED_TAGS
 
-    def summarize(self, cleaned_text: str,
-                  existing_tags: Optional[list[str]] = None) -> dict:
+    def summarize(
+        self,
+        cleaned_text: str,
+        existing_tags: Optional[list[str]] = None,
+        *,
+        existing_folders: Optional[list[str]] = None,
+    ) -> dict:
         if not cleaned_text.strip():
-            return {"title": "", "summary": "", "tags": []}
+            return {"title": "", "summary": "", "tags": [], "folder_path": ""}
 
         tags = existing_tags or self.seed_tags
-        prompt = self._build_summary_prompt(cleaned_text, tags)
+        prompt = self._build_summary_prompt(
+            cleaned_text,
+            tags,
+            existing_folders=existing_folders,
+        )
         response = self._call_llm(prompt, max_tokens=4000)
         return self._parse_response(response)
+
+    def classify_folder(
+        self,
+        cleaned_text: str,
+        *,
+        title: str = "",
+        tags: Optional[list[str]] = None,
+        existing_folders: Optional[list[str]] = None,
+    ) -> str:
+        candidates = [f for f in (existing_folders or []) if f and f.strip() and f.strip() != "Inbox"]
+        folders_str = "、".join(candidates[:30]) if candidates else "（当前暂无自定义专题目录，请直接新建一个合适的中文专题名）"
+        tags_str = ", ".join((tags or [])[:8]) or "无"
+        snippet = (cleaned_text or "").strip()[:3000]
+        prompt = (
+            "你是个人知识库的目录归档助手。请为以下准备存入正式知识库的文稿决定最合适的专题文件夹名称。\n"
+            "硬性规则：\n"
+            "1. 优先从下方「已有专题目录」中选择最贴切的一个，原样输出目录名。\n"
+            "2. 如果已有目录都不贴切，请新建一个简洁清晰的中文专题目录名（2-10 个字，不含斜杠或特殊符号）。\n"
+            "3. 严禁输出 Inbox 或 待读。\n"
+            "4. 只输出一行：folder_path: <目录名>\n\n"
+            f"已有专题目录：{folders_str}\n"
+            f"文稿标题：{title or '未命名'}\n"
+            f"文稿标签：{tags_str}\n"
+            f"文稿节选：\n{snippet}\n"
+        )
+        response = self._call_llm(prompt, max_tokens=200)
+        parsed = self._parse_response(response)
+        folder = str(parsed.get("folder_path") or "").strip()
+        if not folder:
+            first_line = next((line.strip() for line in (response or "").splitlines() if line.strip()), "")
+            folder = re.sub(r"^(?:folder_path|目录|文件夹)\s*[:：]\s*", "", first_line, flags=re.I).strip().strip("\"'`")
+        return "" if folder.lower() == "inbox" else folder
 
     def organize_editable_draft(
         self,
@@ -149,12 +190,30 @@ class Summarizer:
             )
         return self._normalize_editable_draft(parsed, content)
 
-    def _build_summary_prompt(self, cleaned_text: str,
-                              existing_tags: list[str]) -> str:
+    def _build_summary_prompt(
+        self,
+        cleaned_text: str,
+        existing_tags: list[str],
+        *,
+        existing_folders: Optional[list[str]] = None,
+    ) -> str:
         tags_str = ", ".join(existing_tags[:30])
-        return SUMMARY_PROMPT.format(
+        base = SUMMARY_PROMPT.format(
             existing_tags=tags_str,
             cleaned_text=cleaned_text,
+        )
+        if existing_folders is None:
+            return base
+        candidates = [f for f in existing_folders if f and f.strip() and f.strip() != "Inbox"]
+        folders_str = "、".join(candidates[:30]) if candidates else "（暂无已有专题目录，请直接新建一个简洁中文专题名）"
+        return (
+            base
+            + "\n\n4. 归属专题文件夹（folder_path）：\n"
+            + f"- 已有专题目录：{folders_str}\n"
+            + "- 优先从已有专题目录中选一个最贴切的原样填入；如果都不合适，新建一个简洁的中文专题目录名（2-10字）。\n"
+            + "- 严禁填写 Inbox。\n"
+            + "请同时在回复末尾额外增加一行：\n"
+            + "folder_path: <专题文件夹名>"
         )
 
     def _editable_draft_max_tokens(self, content: str) -> int:
@@ -360,4 +419,17 @@ class Summarizer:
             lines = [line.strip() for line in raw.split("\n") if line.strip()]
             summary = lines[0][:100] if lines else "无摘要"
 
-        return {"title": title, "summary": summary, "tags": tags[:5]}
+        folder_match = re.search(r"folder_path:\s*(.+?)(?:\n|$)", raw)
+        folder_path = (
+            folder_match.group(1).strip().strip("\"'`")
+            if folder_match
+            else ""
+        )
+        if folder_path.lower() == "inbox":
+            folder_path = ""
+        return {
+            "title": title,
+            "summary": summary,
+            "tags": tags[:5],
+            "folder_path": folder_path,
+        }

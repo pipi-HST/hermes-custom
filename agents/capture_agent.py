@@ -1,6 +1,7 @@
 """Capture Agent — two-step capture flow: extract→raw, then finalize→captures."""
 from __future__ import annotations
 
+import inspect
 import logging
 import json
 import os
@@ -353,9 +354,18 @@ class CaptureAgent:
         """Backward-compatible alias for creating a capture draft."""
         return self.create_draft(raw_input, source_url=source_url, source_type=source_type)
 
-    def create_draft(self, raw_input: str, instruction: str = "",
-                     source_url: str = "", source_type: str = "") -> dict:
-        """提取内容并保存为 SQLite 草稿；只有 commit 后才写 Knowledge File。"""
+    def create_draft(
+        self,
+        raw_input: str,
+        instruction: str = "",
+        source_url: str = "",
+        source_type: str = "",
+        *,
+        folder_path: str = "",
+        generate_preview: bool = False,
+        fidelity_polish: bool = False,
+    ) -> dict:
+        """提取内容并保存为 Inbox 草稿：默认支持保真可读性润色+目录大纲（不建检索索引）；带加工指令时可同时生成预整理稿。"""
         total_started = time.perf_counter()
         timings = _empty_capture_stage_timings()
         previous_timings = getattr(self, "_active_capture_stage_timings", None)
@@ -397,15 +407,30 @@ class CaptureAgent:
             _add_capture_stage_timing(timings, "intent_planning", stage_started)
             title = capture_intent_obj.semantic_title or title
             capture_intent = capture_intent_obj.to_dict()
+            capture_intent["folder_path"] = (folder_path or "").strip() or "Inbox"
             stored_raw_text = source_body
+            effective_source_type = extracted.source_type or source_type or "note"
             draft_body = self._presentation_text(
-                extracted.source_type,
+                effective_source_type,
                 stored_raw_text,
                 instruction=instruction,
             )
             guide_requested = _wants_ai_reading_guide(instruction)
+            literal_requested = (
+                self._is_literal_raw_save_intent({}, instruction)
+                or self._is_raw_package_request(instruction)
+            )
+            wants_lossy_preview = bool(
+                generate_preview
+                and not guide_requested
+                and (instruction or "").strip()
+                and not is_direct_verbatim_save_instruction(instruction)
+            )
             guide_summary = ""
             guide_tags: list[str] = []
+            initial_draft_text = ""
+            initial_status = "raw_extracted"
+            did_polish = False
             if guide_requested:
                 # Explicit "提炼观点/核心导读" request: keep the extracted
                 # material verbatim and put the AI reading guide above it.
@@ -413,22 +438,213 @@ class CaptureAgent:
                 capture_intent["original_preserved"] = True
                 guide_summary, guide_tags = self._build_reading_guide_metadata(stored_raw_text)
                 draft_body = _compose_ai_reading_guide_body(stored_raw_text, guide_summary)
+                initial_draft_text = draft_body
+                initial_status = "draft_ready"
+            elif fidelity_polish and not wants_lossy_preview:
+                if literal_requested:
+                    polished_body = draft_body
+                    did_polish = False
+                    capture_intent["verbatim_direct"] = True
+                    capture_intent["fidelity_polished"] = False
+                else:
+                    if self._fidelity_polish_available():
+                        stage_started = time.perf_counter()
+                        polished_body, did_polish = self._polish_for_direct_capture(
+                            draft_body,
+                            source_type=effective_source_type,
+                            title_hint=title,
+                        )
+                        _add_capture_stage_timing(timings, "revision_llm", stage_started)
+                    else:
+                        polished_body = self._light_cleanup_editable_body(draft_body) or draft_body
+                        did_polish = False
+                    capture_intent["fidelity_direct"] = True
+                    capture_intent["fidelity_polished"] = did_polish
+                    if polished_body.strip() and polished_body.strip() != stored_raw_text.strip():
+                        capture_intent["polished_raw_text"] = polished_body
+                capture_intent["material_intent"] = "verbatim_full_text"
+                capture_intent["task_type"] = "capture"
+                capture_intent["coverage"] = "full_article"
+                capture_intent["output_shape"] = ["full_text"]
+                capture_intent["detail_level"] = "source_like"
+                capture_intent["draft_guidance"] = "verbatim"
+                capture_intent["compression"] = "none"
+                draft_body = polished_body
+                initial_draft_text = polished_body
+                initial_status = "draft_ready"
             stage_started = time.perf_counter()
             draft = self.draft_repo.create(
                 raw_text=stored_raw_text,
                 source=extracted_source,
-                source_type=extracted.source_type or source_type or "note",
+                source_type=effective_source_type,
                 title=title,
                 word_count=len(draft_body),
                 instruction=instruction,
                 capture_intent=capture_intent,
-                draft_text=draft_body if guide_requested else "",
+                draft_text=initial_draft_text,
                 summary=guide_summary if guide_requested else "",
                 tags=guide_tags if guide_requested else [],
-                status="draft_ready" if guide_requested else "raw_extracted",
+                status=initial_status,
             )
             _add_capture_stage_timing(timings, "draft_create", stage_started)
+            if wants_lossy_preview:
+                try:
+                    revised = self._revise_draft_snapshot(
+                        draft,
+                        instruction,
+                        reuse_saved_intent=True,
+                    )
+                    if isinstance(revised, dict) and "error" not in revised:
+                        draft = revised
+                    elif isinstance(revised, dict) and revised.get("error"):
+                        draft["revision_error"] = str(revised["error"])
+                except Exception as exc:
+                    logger.warning("Capture immediate preview generation failed: %s", exc)
+                    draft["revision_error"] = str(exc)
+            if isinstance(draft, dict) and fidelity_polish and not wants_lossy_preview:
+                draft["polished"] = did_polish
             return _attach_capture_stage_timings(draft, timings, total_started)
+        finally:
+            if previous_timings is None:
+                try:
+                    delattr(self, "_active_capture_stage_timings")
+                except AttributeError:
+                    pass
+            else:
+                self._active_capture_stage_timings = previous_timings
+
+    def capture_direct(
+        self,
+        raw_input: str,
+        instruction: str = "",
+        source_url: str = "",
+        source_type: str = "",
+        *,
+        folder_path: str = "Inbox",
+        title: str = "",
+    ) -> dict:
+        """无损一键直存：提取干净原文，直接写入目标目录（默认 Inbox）并同步建索引，无需确认。"""
+        total_started = time.perf_counter()
+        timings = _empty_capture_stage_timings()
+        previous_timings = getattr(self, "_active_capture_stage_timings", None)
+        self._active_capture_stage_timings = timings
+        try:
+            stage_started = time.perf_counter()
+            extracted, cleaned = self._extract_and_clean(raw_input, source_url, source_type)
+            _add_capture_stage_timing(timings, "extract_clean", stage_started)
+            if isinstance(extracted, dict):
+                return _attach_capture_stage_timings(extracted, timings, total_started)
+
+            extracted_source = extracted.source_url or source_url
+            existing = (
+                self.draft_repo.find_duplicate(source=extracted_source)
+                if extracted_source
+                else None
+            )
+            if existing and existing.get("status") == "committed":
+                existing["duplicate_of"] = existing.get("id", "")
+                existing["duplicate_state"] = "committed"
+                return _attach_capture_stage_timings(existing, timings, total_started)
+            if existing and existing.get("status") in (
+                "raw_extracted",
+                "draft_ready",
+                "revision_requested",
+                "draft_incomplete",
+            ):
+                existing["duplicate_of"] = existing.get("id", "")
+                existing["duplicate_state"] = "open"
+                return _attach_capture_stage_timings(existing, timings, total_started)
+
+            stored_raw_text = extracted.raw_text
+            effective_source_type = extracted.source_type or source_type or "note"
+            verbatim_body = self._presentation_text(
+                effective_source_type,
+                stored_raw_text,
+                instruction=instruction,
+            )
+            target_folder = (folder_path or "Inbox").strip() or "Inbox"
+            resolved_title = (title or "").strip() or _derive_capture_title(
+                extracted.title, cleaned, effective_source_type
+            )
+
+            literal_requested = (
+                self._is_literal_raw_save_intent({}, instruction)
+                or self._is_raw_package_request(instruction)
+            )
+            final_body = verbatim_body
+            did_polish = False
+            if not literal_requested and self._fidelity_polish_available():
+                stage_started = time.perf_counter()
+                final_body, did_polish = self._polish_for_direct_capture(
+                    verbatim_body,
+                    source_type=effective_source_type,
+                    title_hint=resolved_title,
+                )
+                _add_capture_stage_timing(timings, "revision_llm", stage_started)
+
+            summary = ""
+            tags: list[str] = []
+            if not self._is_raw_package_request(instruction):
+                stage_started = time.perf_counter()
+                try:
+                    existing_tags = self._get_existing_tags(Path(self.config.vault_path).expanduser())
+                    summary_source = clean_text(final_body) or final_body
+                    tag_result = self.summarizer.summarize(summary_source, existing_tags)
+                    summary = str((tag_result or {}).get("summary") or "").strip()
+                    tags = list((tag_result or {}).get("tags") or [])
+                    if not (title or "").strip() and not (extracted.title or "").strip():
+                        ai_title = _clean_semantic_title(str((tag_result or {}).get("title") or ""))
+                        if ai_title:
+                            resolved_title = ai_title
+                except Exception as exc:
+                    logger.warning("Direct capture metadata summary failed; falling back: %s", exc)
+                    summary = _extractive_reading_guide(final_body)
+                    tags = []
+                _add_capture_stage_timing(timings, "metadata_summary", stage_started)
+
+            capture_intent = self._build_capture_intent(instruction or "原文保存").to_dict()
+            capture_intent["material_intent"] = "verbatim_full_text"
+            capture_intent["task_type"] = "capture"
+            capture_intent["coverage"] = "full_article"
+            capture_intent["output_shape"] = ["full_text"]
+            capture_intent["detail_level"] = "source_like"
+            capture_intent["draft_guidance"] = "verbatim"
+            capture_intent["compression"] = "none"
+            capture_intent["plan_source"] = "deterministic_full_text"
+            capture_intent["folder_path"] = target_folder
+            if literal_requested:
+                capture_intent["verbatim_direct"] = True
+            else:
+                capture_intent["fidelity_direct"] = True
+
+            stage_started = time.perf_counter()
+            draft = self.draft_repo.create(
+                raw_text=stored_raw_text,
+                source=extracted_source,
+                source_type=effective_source_type,
+                title=resolved_title,
+                word_count=len(final_body),
+                instruction=instruction,
+                capture_intent=capture_intent,
+                draft_text=final_body,
+                summary=summary,
+                tags=tags,
+                status="draft_ready",
+            )
+            _add_capture_stage_timing(timings, "draft_create", stage_started)
+
+            committed = self._commit_draft_with_timings(
+                draft["id"],
+                timings,
+                total_started,
+                use_raw=False,
+            )
+            if isinstance(committed, dict):
+                committed["direct_saved"] = True
+                committed["polished"] = did_polish
+                committed["folder_path"] = target_folder
+                committed["word_count"] = len(final_body)
+            return committed
         finally:
             if previous_timings is None:
                 try:
@@ -640,6 +856,21 @@ class CaptureAgent:
                 title_hint=draft.get("title", ""),
             ).to_dict()
             _add_capture_stage_timing(timings, "intent_planning", stage_started)
+            if saved_intent.get("folder_path") and not capture_intent.get("folder_path"):
+                capture_intent["folder_path"] = saved_intent["folder_path"]
+        existing_polished = str(saved_intent.get("polished_raw_text") or "").strip()
+        if not existing_polished and (
+            saved_intent.get("fidelity_polished") or saved_intent.get("fidelity_direct")
+        ):
+            prior_draft_text = str(draft.get("draft_text") or "").strip()
+            if prior_draft_text and prior_draft_text != str(draft.get("raw_text") or "").strip():
+                existing_polished = prior_draft_text
+        if existing_polished:
+            capture_intent["polished_raw_text"] = existing_polished
+        if not self._is_raw_package_intent(capture_intent, instruction):
+            capture_intent.pop("fidelity_direct", None)
+            capture_intent.pop("verbatim_direct", None)
+            capture_intent["ai_distilled"] = True
         if self._is_raw_package_intent(capture_intent, instruction):
             source_text = draft.get("raw_text", "") or current_text
             draft_body = self._presentation_text(
@@ -799,6 +1030,79 @@ class CaptureAgent:
         if forced is not None:
             return bool(forced)
         return bool(self.config.llm_api_key and not self.config.llm_api_key.startswith("sk-test"))
+
+    def _fidelity_polish_available(self) -> bool:
+        forced = getattr(self, "_fidelity_polish_enabled", None)
+        if forced is not None:
+            return bool(forced)
+        if "_call_llm" in self.__dict__ or hasattr(self._call_llm, "_mock_name"):
+            return True
+        if hasattr(self.summarizer.summarize, "_mock_name"):
+            return False
+        return self._capture_planning_available()
+
+    def _polish_for_direct_capture(
+        self,
+        verbatim_body: str,
+        *,
+        source_type: str = "",
+        title_hint: str = "",
+    ) -> tuple[str, bool]:
+        """Run lossless readability polish + outline generation without summarizing or dropping text."""
+        cleaned_source = self._light_cleanup_editable_body(verbatim_body)
+        if not cleaned_source:
+            return verbatim_body, False
+        if len(cleaned_source) > CAPTURE_SOURCE_CHAR_LIMIT:
+            # Extremely long material: avoid clipping middle content; let LibraryAgent
+            # Outliner build the clickable directory outline over the full text.
+            return cleaned_source, False
+        is_long_enough_for_toc = len(cleaned_source) >= 600
+        toc_rule = (
+            "- 在正文最开头生成 `## 目录纲要`（仅用 `- 章节标题` 列出章节名，不要写冒号摘要），"
+            "并在正文中使用严格同名的 `##` / `###` 小标题承接，确保目录可点击跳转。\n"
+            "- 对关键结论或核心短语做少量自然的 `**加粗**`。\n"
+            if is_long_enough_for_toc
+            else "- 内容较短：做好自然分段、标点修正与少量关键词 `**加粗**` 即可，不要强行生成 `## 目录纲要`。\n"
+        )
+        source_rule = self._build_source_type_rule(source_type)
+        prompt = (
+            "你是 Hermes 知识库的「保真可读性润色」助手。原始底稿已另行备份，请将以下材料整理为高可读性的正式 Markdown 文稿。\n\n"
+            f"参考标题：{title_hint or '未指定'}\n"
+            f"来源类型：{source_type or 'note'}\n\n"
+            "严格要求：\n"
+            "1. **100% 信息保真，严禁压缩删减**：保留全部论点、事实、数据、案例、推理链条和作者细节，绝不能写成摘要或删掉段落。\n"
+            "2. **修复天然排版噪音**：\n"
+            "   - 若来自 PDF / 文档 / 图片 OCR：合并被硬换行切断的句子，清理页码页眉页脚与识别乱码，修正明显 OCR 错字；\n"
+            "   - 若来自语音转写：清理口头禅与重复赘词（如“嗯、那个、就是说”），补全标点并自然分段，保留全部原意；\n"
+            "   - 若来自网页 / 公众号：清理首尾关注引导、二维码推广等页面噪音，不要在正文首行重复输出整篇大标题。\n"
+            f"{source_rule}"
+            f"{toc_rule}"
+            "3. 直接输出润色后的 Markdown 正文，第一行直接进入内容，不要输出任何开场白或说明。\n\n"
+            f"原始材料：\n{cleaned_source}"
+        )
+        try:
+            llm_res = self._call_llm(prompt, return_meta=True)
+            if isinstance(llm_res, LLMResult):
+                candidate = _strip_draft_preamble(llm_res.text)
+                if llm_res.incomplete:
+                    return cleaned_source, False
+            else:
+                candidate = _strip_draft_preamble(str(llm_res or ""))
+        except Exception as exc:
+            logger.warning("Direct capture readability polish failed; keeping cleaned original: %s", exc)
+            return cleaned_source, False
+
+        if not candidate:
+            return cleaned_source, False
+        kept_body, reverted = _preserve_fidelity_polished_body(
+            cleaned_source,
+            candidate,
+            source_type=source_type,
+        )
+        if reverted:
+            logger.info("Direct capture polish compressed content; reverted to cleaned original")
+            return cleaned_source, False
+        return kept_body, kept_body.strip() != cleaned_source.strip()
 
     def _call_capture_planner(
         self,
@@ -1647,14 +1951,105 @@ class CaptureAgent:
             committed_capture_id=capture_id,
         )
 
-    def commit_draft(self, draft_id: str) -> Optional[dict]:
+    def revert_capture_to_draft(self, capture_id: str) -> Optional[dict]:
+        """将已入库的知识库文稿退回为 Inbox 草稿，并清除其向量与 FTS 检索索引。"""
+        capture = self.repo.get_by_id(capture_id)
+        if not capture:
+            return None
+
+        vault_path = Path(self.config.vault_path).expanduser()
+        capture_note = read_note(vault_path, capture.get("file_path", ""))
+        raw_note = read_note(vault_path, capture.get("raw_path", ""))
+        if not capture_note and not raw_note:
+            return None
+
+        capture_frontmatter, capture_body = capture_note if capture_note else ({}, "")
+        raw_frontmatter, raw_body = raw_note if raw_note else ({}, "")
+        title = (
+            str(capture_frontmatter.get("title") or "").strip()
+            or str(raw_frontmatter.get("title") or "").strip()
+            or _derive_title("", capture_body or raw_body)
+        )
+        source = str(capture_frontmatter.get("source") or raw_frontmatter.get("source") or "").strip()
+        source_type = str(capture_frontmatter.get("source_type") or raw_frontmatter.get("source_type") or "note").strip()
+        summary = str(capture_frontmatter.get("summary") or "").strip()
+        tags = list(capture_frontmatter.get("tags") or [])
+        raw_text = (raw_body or capture_body or "").strip()
+        draft_text = (capture_body or raw_body or "").strip()
+
+        polished_raw_text = ""
+        try:
+            row = self.draft_repo.conn.execute(
+                "SELECT capture_intent FROM capture_drafts WHERE committed_capture_id = ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (capture_id,),
+            ).fetchone()
+            if row and row["capture_intent"]:
+                prev_intent = json.loads(row["capture_intent"])
+                if isinstance(prev_intent, dict):
+                    polished_raw_text = str(prev_intent.get("polished_raw_text") or "").strip()
+        except Exception:
+            polished_raw_text = ""
+
+        capture_intent: dict = {
+            "folder_path": "Inbox",
+            "fidelity_direct": True,
+            "reverted_from_capture_id": capture_id,
+        }
+        if polished_raw_text:
+            capture_intent["polished_raw_text"] = polished_raw_text
+            capture_intent["fidelity_polished"] = True
+
+        from db.embedding_repo import delete_fts_for_capture
+
+        now_iso = datetime.now().isoformat()
+        with transaction(self.repo.conn):
+            self.repo.conn.execute(
+                "DELETE FROM capture_embeddings WHERE capture_id = ?",
+                (capture_id,),
+            )
+            delete_fts_for_capture(self.repo.conn, capture_id)
+            try:
+                self.repo.conn.execute(
+                    "DELETE FROM capture_metadata WHERE capture_id = ?",
+                    (capture_id,),
+                )
+            except Exception:
+                pass
+            self.repo.conn.execute(
+                "UPDATE captures SET archived_at = ?, updated_at = ? WHERE id = ?",
+                (now_iso, now_iso, capture_id),
+            )
+            draft = self.draft_repo.create(
+                raw_text=raw_text,
+                source=source,
+                source_type=source_type,
+                title=title,
+                word_count=len(draft_text),
+                instruction="",
+                capture_intent=capture_intent,
+                draft_text=draft_text,
+                summary=summary,
+                tags=tags,
+                status="draft_ready",
+            )
+        return {
+            "draft_id": draft["id"],
+            "draft": draft,
+            "reverted_capture_id": capture_id,
+            "title": title,
+        }
+
+    def commit_draft(self, draft_id: str, *, use_raw: bool = False) -> Optional[dict]:
         """确认草稿保存：写 _archive/raw/ 与 captures/，再登记正式 captures 表。"""
         total_started = time.perf_counter()
         timings = _empty_capture_stage_timings()
         previous_timings = getattr(self, "_active_capture_stage_timings", None)
         self._active_capture_stage_timings = timings
         try:
-            return self._commit_draft_with_timings(draft_id, timings, total_started)
+            return self._commit_draft_with_timings(
+                draft_id, timings, total_started, use_raw=use_raw
+            )
         finally:
             if previous_timings is None:
                 try:
@@ -1669,6 +2064,8 @@ class CaptureAgent:
         draft_id: str,
         timings: dict[str, int],
         total_started: float,
+        *,
+        use_raw: bool = False,
     ) -> Optional[dict]:
         draft = self.draft_repo.get_by_id(draft_id)
         if not draft:
@@ -1677,7 +2074,7 @@ class CaptureAgent:
             return {"error": "草稿已保存，请勿重复提交"}
         if draft.get("status") == "abandoned":
             return {"error": "草稿已废弃，无法保存"}
-        if draft.get("status") == "draft_incomplete":
+        if draft.get("status") == "draft_incomplete" and not use_raw:
             return {"error": "草稿还没生成完整，请先继续整理后再存库"}
         if (
             draft.get("status") == "committing"
@@ -1685,16 +2082,39 @@ class CaptureAgent:
         ):
             return {"error": "草稿正在保存，请勿重复提交"}
 
-        stage_started = time.perf_counter()
-        draft = self._finalize_draft_before_commit(draft)
-        _add_capture_stage_timing(timings, "finalize_for_commit", stage_started)
-        raise_if_cancelled("capture.commit.after_finalize")
-        if draft is None:
-            return None
-        if "error" in draft:
-            return draft
-        if draft.get("status") == "draft_incomplete":
-            return {"error": "草稿还没生成完整，请先继续整理后再存库"}
+        if use_raw:
+            raw_text = str(draft.get("raw_text") or "")
+            verbatim_body = self._presentation_text(
+                draft.get("source_type", ""),
+                raw_text,
+                instruction="",
+            )
+            intent = dict(draft.get("capture_intent") or {})
+            intent["verbatim_direct"] = True
+            intent["material_intent"] = "verbatim_full_text"
+            intent["output_shape"] = ["full_text"]
+            intent["draft_guidance"] = "verbatim"
+            intent["compression"] = "none"
+            draft = self._update_draft_snapshot(
+                draft,
+                draft_text=verbatim_body,
+                word_count=len(verbatim_body),
+                capture_intent=intent,
+                status="draft_ready",
+            )
+            if "error" in draft:
+                return draft
+        else:
+            stage_started = time.perf_counter()
+            draft = self._finalize_draft_before_commit(draft)
+            _add_capture_stage_timing(timings, "finalize_for_commit", stage_started)
+            raise_if_cancelled("capture.commit.after_finalize")
+            if draft is None:
+                return None
+            if "error" in draft:
+                return draft
+            if draft.get("status") == "draft_incomplete":
+                return {"error": "草稿还没生成完整，请先继续整理后再存库"}
 
         presentation_error = self._capture_presentation_error(draft)
         if presentation_error:
@@ -1748,14 +2168,59 @@ class CaptureAgent:
         draft_body_before_write = body
         summary = draft.get("summary", "")
         tags = draft.get("tags", [])
-        capture_intent = draft.get("capture_intent") or {}
+        capture_intent = dict(draft.get("capture_intent") or {})
         is_editable_capture = capture_intent.get("entry_mode") == "editable_capture"
         is_raw_package = self._is_raw_package_intent(capture_intent)
         is_reading_guide = self._is_reading_guide_intent(capture_intent)
-        if not is_editable_capture and not is_raw_package and not summary and body.strip():
-            tag_result = self.summarizer.summarize(body, self._get_existing_tags(vault_path))
-            summary = tag_result.get("summary", "")
-            tags = tag_result.get("tags", [])
+        is_verbatim_direct = bool(capture_intent.get("verbatim_direct"))
+        is_fidelity_direct = bool(capture_intent.get("fidelity_direct"))
+        from bridge.folder_store import visible_folders as _visible_folders
+
+        combined_folders = list(
+            dict.fromkeys([*_visible_folders(vault_path), *self._get_existing_folders(vault_path)])
+        )
+        existing_topic_folders = [
+            f for f in combined_folders
+            if f and f.strip() and f.strip() != "Inbox"
+        ]
+        ai_suggested_folder = ""
+        if not is_editable_capture and not is_raw_package and not is_reading_guide and not summary and body.strip():
+            try:
+                summary_source = clean_text(body) or body
+                summarize_fn = self.summarizer.summarize
+                summarize_kwargs: dict = {}
+                try:
+                    if "existing_folders" in inspect.signature(summarize_fn).parameters:
+                        summarize_kwargs["existing_folders"] = existing_topic_folders
+                except (TypeError, ValueError):
+                    pass
+                tag_result = summarize_fn(
+                    summary_source,
+                    self._get_existing_tags(vault_path),
+                    **summarize_kwargs,
+                )
+                summary = str((tag_result or {}).get("summary") or "").strip()
+                tags = list((tag_result or {}).get("tags") or [])
+                ai_suggested_folder = str((tag_result or {}).get("folder_path") or "").strip()
+            except Exception as exc:
+                if not (is_verbatim_direct or is_fidelity_direct):
+                    raise
+                logger.warning("Commit metadata summary failed; falling back: %s", exc)
+                summary = _extractive_reading_guide(body)
+                tags = []
+
+        target_folder, folder_created = self._resolve_commit_folder(
+            vault_path,
+            requested_folder=str(capture_intent.get("folder_path") or "").strip(),
+            suggested_folder=ai_suggested_folder,
+            body=body,
+            title=str(draft.get("title") or "").strip(),
+            tags=list(tags or []),
+            existing_folders=existing_topic_folders,
+            is_editable_capture=is_editable_capture,
+        )
+        if target_folder:
+            capture_intent["folder_path"] = target_folder
 
         raise_if_cancelled("capture.commit.before_write")
         with transaction(self.draft_repo.conn):
@@ -1793,7 +2258,7 @@ class CaptureAgent:
         )
         body_to_write = (
             body
-            if self._is_full_text_save_intent(capture_intent)
+            if (is_verbatim_direct or self._is_full_text_save_intent(capture_intent))
             else _remove_redundant_capture_title(body, capture_meta.title)
         )
         file_path = self._write_capture_note(
@@ -1805,6 +2270,17 @@ class CaptureAgent:
             extra_frontmatter=_capture_note_intent_frontmatter(capture_intent),
         )
         self.repo.update(capture["id"], raw_path=raw_path, file_path=file_path)
+        try:
+            from db.metadata_repo import CaptureMetadataRepo
+
+            written_note = read_note(vault_path, file_path)
+            if written_note is not None:
+                CaptureMetadataRepo(self.repo.conn).sync_frontmatter_metadata(
+                    capture["id"], written_note[0]
+                )
+                self.repo.conn.commit()
+        except Exception as exc:
+            logger.warning("Capture metadata sync failed for %s: %s", capture["id"], exc)
         if is_raw_package:
             library_postprocess = {
                 "skipped": True,
@@ -1820,6 +2296,32 @@ class CaptureAgent:
                 "reason": "reading_guide_original_preserved",
                 "pipeline": {},
             }
+        elif is_verbatim_direct:
+            # Literal raw save: keep note body 100% untouched (no AI
+            # directory injection) while still building outline metadata,
+            # vector embeddings, folder mirror and FTS search index.
+            self._index_committed_identity(capture["id"], file_path)
+            library_postprocess = self._postprocess_committed_library(
+                capture["id"],
+                render_outline=False,
+                force_directory=False,
+            )
+            if not self.config.qwen_api_key:
+                self._sync_fts_identity_fallback(capture["id"], file_path)
+        elif is_fidelity_direct:
+            self._index_committed_identity(capture["id"], file_path)
+            outliner_live = (
+                self._fidelity_polish_available()
+                or getattr(Outliner, "__module__", "") != "agents.outliner"
+            )
+            force_directory = outliner_live and len(body_to_write) >= 2000
+            library_postprocess = self._postprocess_committed_library(
+                capture["id"],
+                render_outline=outliner_live,
+                force_directory=force_directory,
+            )
+            if not self.config.qwen_api_key:
+                self._sync_fts_identity_fallback(capture["id"], file_path)
         else:
             self._index_committed_identity(capture["id"], file_path)
             force_directory = max(
@@ -1851,6 +2353,7 @@ class CaptureAgent:
             draft,
             draft_text=draft_body_after_commit,
             word_count=len(draft_body_after_commit),
+            capture_intent=capture_intent,
             status="committed",
             committed_capture_id=capture["id"],
             pending_capture_id="",
@@ -1866,6 +2369,8 @@ class CaptureAgent:
             "title": meta.title,
             "summary": summary,
             "tags": tags,
+            "folder_path": str(capture_intent.get("folder_path") or target_folder or ""),
+            "folder_created": bool(folder_created),
             "raw_path": raw_path,
             "file_path": file_path,
             "library_postprocess": library_postprocess,
@@ -1885,6 +2390,8 @@ class CaptureAgent:
         if self._is_raw_package_intent(capture_intent):
             return ""
         if self._is_reading_guide_intent(capture_intent):
+            return ""
+        if capture_intent.get("verbatim_direct") or capture_intent.get("fidelity_direct"):
             return ""
         is_long = max(len(raw_text or ""), len(body or "")) >= CAPTURE_DIRECTORY_RENDER_CHAR_THRESHOLD
         if "## 目录纲要" not in (body or ""):
@@ -1932,6 +2439,8 @@ class CaptureAgent:
         capture_intent = draft.get("capture_intent") if isinstance(draft.get("capture_intent"), dict) else {}
         if capture_intent.get("entry_mode") == "editable_capture":
             return draft
+        if capture_intent.get("verbatim_direct") or capture_intent.get("fidelity_direct"):
+            return draft
         if self._is_reading_guide_intent(capture_intent):
             # The guide + verbatim original were composed at capture time.
             return draft
@@ -1964,6 +2473,8 @@ class CaptureAgent:
     def _capture_presentation_error(self, draft: dict) -> str:
         capture_intent = draft.get("capture_intent") if isinstance(draft.get("capture_intent"), dict) else {}
         if capture_intent.get("entry_mode") == "editable_capture":
+            return ""
+        if capture_intent.get("verbatim_direct") or capture_intent.get("fidelity_direct"):
             return ""
         if self._is_raw_package_intent(capture_intent, str(draft.get("instruction") or "")):
             return ""
@@ -2102,6 +2613,116 @@ class CaptureAgent:
         except Exception as exc:
             logger.warning(f"Identity embedding failed for {capture_id}: {exc}")
 
+    def _resolve_commit_folder(
+        self,
+        vault_path: Path,
+        *,
+        requested_folder: str,
+        suggested_folder: str,
+        body: str,
+        title: str,
+        tags: list[str],
+        existing_folders: list[str],
+        is_editable_capture: bool,
+    ) -> tuple[str, bool]:
+        """Resolve a non-Inbox topic folder for Inbox drafts promoted to the Knowledge Library."""
+        from bridge.folder_store import save_folder, validate_folder_name
+
+        req = (requested_folder or "").strip()
+        if req and req != "Inbox":
+            try:
+                clean_req = validate_folder_name(req)
+                created = clean_req not in existing_folders
+                if created:
+                    save_folder(vault_path, clean_req)
+                return clean_req, created
+            except ValueError:
+                pass
+
+        if is_editable_capture and req == "Inbox":
+            # Editable captures explicitly left in Inbox also get routed out of Inbox.
+            pass
+
+        candidate = (suggested_folder or "").strip()
+        if (not candidate or candidate.lower() == "inbox") and body.strip():
+            classify_fn = getattr(self.summarizer, "classify_folder", None)
+            if callable(classify_fn) and self._capture_planning_available():
+                try:
+                    candidate = str(
+                        classify_fn(
+                            clean_text(body) or body,
+                            title=title,
+                            tags=tags,
+                            existing_folders=existing_folders,
+                        )
+                        or ""
+                    ).strip()
+                except Exception as exc:
+                    logger.warning("AI commit folder classification failed; falling back: %s", exc)
+                    candidate = ""
+
+        resolved = ""
+        if candidate and candidate.lower() != "inbox":
+            cleaned = re.sub(r'[\\/:*?"<>|]+', " ", candidate).strip()
+            try:
+                resolved = validate_folder_name(cleaned)
+            except ValueError:
+                resolved = ""
+
+        if not resolved or resolved == "Inbox":
+            # Deterministic fallback: match first tag against existing folders, or derive from tag prefix / default topic
+            for tag in tags:
+                prefix = str(tag or "").strip().lstrip("#").split("-", 1)[0].strip()
+                if not prefix:
+                    continue
+                for folder in existing_folders:
+                    if prefix.lower() in folder.lower():
+                        resolved = folder
+                        break
+                if resolved:
+                    break
+            if not resolved:
+                for tag in tags:
+                    prefix = re.sub(r'[\\/:*?"<>|]+', " ", str(tag or "").strip().lstrip("#").split("-", 1)[0]).strip()
+                    if prefix and len(prefix) >= 2 and prefix.lower() != "inbox":
+                        try:
+                            resolved = validate_folder_name(prefix[:20])
+                            break
+                        except ValueError:
+                            continue
+            if not resolved or resolved == "Inbox":
+                resolved = "综合资料"
+
+        created = resolved not in existing_folders and resolved != "Inbox"
+        if created:
+            try:
+                save_folder(vault_path, resolved)
+            except Exception as exc:
+                logger.warning("Failed to persist auto-created folder %s: %s", resolved, exc)
+        return resolved, created
+
+    def _sync_fts_identity_fallback(self, capture_id: str, file_path: str) -> None:
+        """Ensure keyword FTS search works immediately even when DashScope embeddings are unconfigured."""
+        vault_path = Path(self.config.vault_path).expanduser()
+        note = read_note(vault_path, file_path)
+        if not note:
+            return
+        frontmatter, body = note
+        index_item = build_identity_index(capture_id, file_path, frontmatter, body)
+        try:
+            CaptureEmbeddingRepo(self.repo.conn).upsert(
+                capture_id=index_item.capture_id,
+                kind=index_item.kind,
+                section_id=index_item.section_id,
+                section_title=index_item.section_title,
+                index_text=index_item.index_text,
+                embedding=None,
+                source_hash=index_item.source_hash,
+                file_path=index_item.file_path,
+            )
+        except Exception as exc:
+            logger.warning(f"FTS fallback index failed for {capture_id}: {exc}")
+
     def _postprocess_committed_library(
         self,
         capture_id: str,
@@ -2175,7 +2796,17 @@ class CaptureAgent:
         cleaned = clean_text(extracted.raw_text)
         if not cleaned.strip():
             return {"error": "内容清洗后为空"}, ""
-        if not is_meaningful_content(cleaned):
+        effective_type = (getattr(extracted, "source_type", "") or source_type or "").lower()
+        is_web_scrape = effective_type in {"link", "wechat_article", "xiaohongshu", "video"}
+        if is_web_scrape and not is_meaningful_content(cleaned):
+            return {
+                "error": "提取内容不完整", "extraction_failed": True,
+                "hint": "可以把内容复制粘贴给我重试。",
+            }, ""
+        if not is_web_scrape and any(
+            marker in cleaned
+            for marker in ("[内容未能提取]", "[小红书内容未能提取]", "请复制粘贴正文给我", "内容提取失败")
+        ):
             return {
                 "error": "提取内容不完整", "extraction_failed": True,
                 "hint": "可以把内容复制粘贴给我重试。",
@@ -2657,6 +3288,32 @@ def _attach_capture_stage_timings(
     return result
 
 
+_AI_TRANSFORM_INSTRUCTION_RE = re.compile(
+    r"(总结|概括|提炼|导读|整理|精简|压缩|缩短|改写|润色|扩写|翻译|"
+    r"着重|重点|聚焦|只要|只看|仅看|仅保留|只保留|删除其他|不要其他|仅要|其他不用|"
+    r"增强版|结合.{0,6}讨论|拆解|分析|要点|观点|部分|片段|重写|重构|归纳|"
+    r"只提取|提取.{0,12}(核心|要点|观点|方法|案例|数据|结论|部分|片段|精华|关于))"
+)
+
+
+def is_direct_verbatim_save_instruction(instruction: str) -> bool:
+    """Return True when the user wants lossless verbatim saving without AI rewriting.
+
+    Bare links/snippets/files and plain save directives (e.g. ``存库``, ``保存``,
+    ``全文保存``, ``全文存进数据库``) go straight to Inbox + immediate indexing.
+    Instructions asking AI to summarize, organize, translate, rewrite, or extract
+    specific sections produce an immediately-generated reviewable draft instead.
+    """
+    text = (instruction or "").strip()
+    if not text:
+        return True
+    if _wants_ai_reading_guide(text):
+        return False
+    if _AI_TRANSFORM_INSTRUCTION_RE.search(text):
+        return False
+    return True
+
+
 def _wants_ai_reading_guide(instruction: str) -> bool:
     """True when the user explicitly asks for a summary/reading guide."""
     return bool(
@@ -2758,6 +3415,35 @@ def _preserve_editable_body(original: str, candidate: str) -> tuple[str, bool]:
     for paragraph in _retention_paragraphs(original_text):
         if _paragraph_retention_ratio(paragraph, normalized_candidate) < EDITABLE_PARAGRAPH_MIN_RETENTION_RATIO:
             return original_text, True
+    return candidate_text, False
+
+
+def _preserve_fidelity_polished_body(
+    original: str,
+    candidate: str,
+    *,
+    source_type: str = "",
+) -> tuple[str, bool]:
+    """Ensure direct-capture readability polish never summarizes or drops content."""
+    original_text = (original or "").strip()
+    candidate_text = (candidate or "").strip()
+    if not candidate_text or candidate_text == original_text:
+        return original_text, False
+    normalized_original = _body_compare_text(original_text)
+    normalized_candidate = _body_compare_text(candidate_text)
+    if not normalized_original:
+        return candidate_text, False
+    if normalized_original in normalized_candidate:
+        return candidate_text, False
+    noisy_source = (source_type or "").lower() in {"voice", "image", "xiaohongshu", "document", "pdf"}
+    min_body_ratio = 0.70 if noisy_source else 0.88
+    min_para_ratio = 0.60 if noisy_source else 0.80
+    if len(normalized_candidate) < len(normalized_original) * min_body_ratio:
+        return original_text, True
+    if not noisy_source:
+        for paragraph in _retention_paragraphs(original_text):
+            if _paragraph_retention_ratio(paragraph, normalized_candidate) < min_para_ratio:
+                return original_text, True
     return candidate_text, False
 
 

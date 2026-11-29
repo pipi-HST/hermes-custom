@@ -213,6 +213,7 @@ def _start_reading_session(
         meta={
             "initial_message": message,
             "excerpt_preview": _clip(effective_excerpt, 2000 if extracted_text else 500),
+            "extracted_text": extracted_text[:24000] if extracted_text else (excerpt[:24000] if excerpt else ""),
             "extracted_word_count": len(extracted_text),
             "file_ref": file_ref,
             "image_ref": image_ref,
@@ -751,6 +752,58 @@ def _resolve_note_folder(conn, draft: dict, explicit: str = "") -> str:
     return "Inbox"
 
 
+def _classify_non_inbox_note_folder(
+    *,
+    config,
+    vault_path: Path,
+    title: str,
+    summary: str,
+    tags: list[str],
+    body: str,
+) -> tuple[str, bool]:
+    """Classify an answer-derived note into a non-Inbox topic folder."""
+    from agents.summarizer import Summarizer
+    from bridge.folder_store import save_folder, validate_folder_name, visible_folders
+
+    existing = [f for f in visible_folders(vault_path) if f and f != "Inbox"]
+    folder_candidate = ""
+    api_key = str(getattr(config, "llm_api_key", "") or "").strip()
+    if api_key:
+        try:
+            summarizer = Summarizer(
+                api_key=api_key,
+                model="deepseek-v4-flash",
+                base_url=str(getattr(config, "llm_base_url", "") or "https://api.deepseek.com"),
+            )
+            folder_candidate = summarizer.classify_folder(
+                title=title,
+                summary=summary,
+                tags=tags,
+                existing_folders=existing,
+                body_excerpt=(body or "")[:1200],
+            )
+        except Exception:
+            folder_candidate = ""
+
+    cleaned = validate_folder_name(folder_candidate) if folder_candidate else ""
+    if not cleaned or cleaned == "Inbox":
+        for tag in tags:
+            prefix = str(tag).strip().lstrip("#").split("-")[0].strip()
+            candidate = validate_folder_name(prefix)
+            if candidate and candidate != "Inbox":
+                cleaned = candidate
+                break
+    if not cleaned or cleaned == "Inbox":
+        cleaned = existing[0] if existing else "综合资料"
+
+    folder_created = cleaned not in existing
+    try:
+        save_folder(vault_path, cleaned)
+    except Exception:
+        pass
+    return cleaned, folder_created
+
+
 def _commit_independent_note(
     config,
     vault_path: Path,
@@ -778,11 +831,6 @@ def _commit_independent_note(
     if draft_summary:
         frontmatter["story"] = draft_summary
     draft_meta = draft.get("meta_json") if isinstance(draft.get("meta_json"), dict) else {}
-    explicit_folder = str(draft_meta.get("folder_path") or "").strip()
-    note_folder = _resolve_note_folder(capture_repo.conn, draft, explicit_folder)
-    frontmatter["folder_path"] = note_folder
-    if explicit_folder or note_folder != "Inbox":
-        frontmatter["source_kind"] = "topic_synthesis"
     metadata = draft_meta.get("metadata") if isinstance(draft_meta.get("metadata"), dict) else {}
     metadata_tags = metadata.get("tags") if isinstance(metadata.get("tags"), list) else []
     tags = [str(tag).strip() for tag in metadata_tags if str(tag).strip()][:8]
@@ -790,6 +838,23 @@ def _commit_independent_note(
         tags = _extract_tags(draft_title, draft.get("draft_text", ""))
     if tags:
         frontmatter["tags"] = tags
+    explicit_folder = str(draft_meta.get("folder_path") or "").strip()
+    if explicit_folder == "Inbox":
+        explicit_folder = ""
+    note_folder = _resolve_note_folder(capture_repo.conn, draft, explicit_folder)
+    folder_created = False
+    if note_folder == "Inbox":
+        note_folder, folder_created = _classify_non_inbox_note_folder(
+            config=config,
+            vault_path=vault_path,
+            title=draft_title,
+            summary=draft_summary,
+            tags=tags,
+            body=draft.get("draft_text", ""),
+        )
+    frontmatter["folder_path"] = note_folder
+    if explicit_folder or note_folder != "Inbox":
+        frontmatter["source_kind"] = "topic_synthesis"
     write_result = _write_note_file(
         vault_path=vault_path,
         folder=folder,
@@ -803,6 +868,12 @@ def _commit_independent_note(
     )
     rel_path = write_result.file_path
     capture_repo.update(capture_id, file_path=rel_path, raw_path="")
+    try:
+        from db.metadata_repo import CaptureMetadataRepo
+
+        CaptureMetadataRepo(capture_repo.conn).sync_frontmatter_metadata(capture_id, frontmatter)
+    except Exception:
+        pass
     library_report = _postprocess_committed_learning_note(config, repo, capture_id)
     repo.update_draft(draft["id"], status="committed", target_capture_id=capture_id)
     repo.update_session(draft["session_id"], status="committed", committed_artifact_id=rel_path)
@@ -833,6 +904,8 @@ def _commit_independent_note(
             "artifact_type": "capture_note",
             "source_output_type": draft["output_type"],
             "file_path": rel_path,
+            "folder_path": note_folder,
+            "folder_created": folder_created,
             "library_postprocess": library_report,
             "write_service": "knowledge_write_service",
             "write_backup_path": write_result.backup_path,

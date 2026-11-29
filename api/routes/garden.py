@@ -80,6 +80,7 @@ class GardenCardUpdateRequest(BaseModel):
     claim: str | None = None
     markdown: str | None = None
     source_theme: str | None = None
+    tags: list[str] | None = None
 
 
 class GardenDraftReviseRequest(BaseModel):
@@ -348,6 +349,16 @@ def create_garden_router(
             merged["claim"] = body.claim.strip()
         if body.markdown is not None:
             merged["content_markdown"] = body.markdown.strip()
+        if body.tags is not None:
+            cleaned_tags: list[str] = []
+            seen: set[str] = set()
+            for raw_tag in body.tags:
+                tag = str(raw_tag or "").strip().lstrip("#")
+                if tag and tag not in seen:
+                    seen.add(tag)
+                    cleaned_tags.append(tag)
+            merged["tags"] = cleaned_tags
+            merged["tags_customized"] = True
         updated = update_garden_card(
             capture_repo,
             card_id,
@@ -397,6 +408,28 @@ def _card_view(conn, vault_path: Path, row) -> dict:
     if kind not in CARD_KINDS:
         kind = "viewpoint"
     body = str(payload.get("content_markdown") or data.get("content_markdown") or "").strip()
+    sources_with_tags = [
+        _source_for_capture_with_tags(conn, vault_path, capture_id)
+        for capture_id in capture_ids
+    ]
+    sources = [src for src, _src_tags in sources_with_tags]
+    own_tags = [str(t).strip().lstrip("#") for t in (payload.get("tags") or []) if str(t).strip().lstrip("#")]
+    if payload.get("tags_customized"):
+        card_tags = own_tags
+    else:
+        merged_tags: list[str] = []
+        seen_tags: set[str] = set()
+        for t in own_tags:
+            if t not in seen_tags:
+                seen_tags.add(t)
+                merged_tags.append(t)
+        for _src, src_tags in sources_with_tags:
+            for t in src_tags:
+                clean_t = str(t).strip().lstrip("#")
+                if clean_t and clean_t not in seen_tags:
+                    seen_tags.add(clean_t)
+                    merged_tags.append(clean_t)
+        card_tags = merged_tags
     return {
         "id": str(data.get("id") or ""),
         "title": payload.get("title") or data.get("title") or "未命名卡片",
@@ -409,6 +442,7 @@ def _card_view(conn, vault_path: Path, row) -> dict:
         "markdown": body,
         "content_markdown": body,
         "payload": payload,
+        "tags": card_tags,
         "source_theme": str(
             data.get("source_theme") or raw_payload.get("source_theme") or ""
         ),
@@ -416,17 +450,14 @@ def _card_view(conn, vault_path: Path, row) -> dict:
         "knowledge_links": legacy["knowledge_links"],
         "key_materials": legacy["key_materials"],
         "my_view": legacy["my_view"],
-        "sources": [
-            _source_for_capture(conn, vault_path, capture_id)
-            for capture_id in capture_ids
-        ],
+        "sources": sources,
         "source_count": len(capture_ids),
         "citation_count": int(data.get("citation_count") or 0),
         "last_cited_at": str(data.get("last_cited_at") or ""),
     }
 
 
-def _source_for_capture(conn, vault_path: Path, capture_id: str) -> dict:
+def _source_for_capture_with_tags(conn, vault_path: Path, capture_id: str) -> tuple[dict, list[str]]:
     row = conn.execute(
         "SELECT id, file_path FROM captures WHERE id = ?", (capture_id,)
     ).fetchone()
@@ -439,12 +470,15 @@ def _source_for_capture(conn, vault_path: Path, capture_id: str) -> dict:
         if len(rows) == 1:
             row = rows[0]
     if row is None:
-        return {
-            "id": capture_id,
-            "title": "未找到来源材料",
-            "file_path": "",
-            "summary": "",
-        }
+        return (
+            {
+                "id": capture_id,
+                "title": "未找到来源材料",
+                "file_path": "",
+                "summary": "",
+            },
+            [],
+        )
     file_path = str(row["file_path"] or "")
     frontmatter, _body = read_capture_note(vault_path, {"file_path": file_path})
     title = (
@@ -452,12 +486,25 @@ def _source_for_capture(conn, vault_path: Path, capture_id: str) -> dict:
         or Path(file_path).stem
         or str(row["id"])
     )
-    return {
-        "id": str(row["id"]),
-        "title": title,
-        "file_path": file_path,
-        "summary": str(frontmatter.get("story") or "").strip(),
-    }
+    raw_fm_tags = frontmatter.get("tags")
+    fm_tags = (
+        [str(t).strip().lstrip("#") for t in raw_fm_tags if str(t).strip().lstrip("#")]
+        if isinstance(raw_fm_tags, list)
+        else []
+    )
+    return (
+        {
+            "id": str(row["id"]),
+            "title": title,
+            "file_path": file_path,
+            "summary": str(frontmatter.get("story") or "").strip(),
+        },
+        fm_tags,
+    )
+
+
+def _source_for_capture(conn, vault_path: Path, capture_id: str) -> dict:
+    return _source_for_capture_with_tags(conn, vault_path, capture_id)[0]
 
 
 def _json_list(value: Any) -> list:

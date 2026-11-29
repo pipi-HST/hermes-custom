@@ -79,9 +79,16 @@ def search_captures(
     if not rows:
         rows = repo.list_all(limit=_clamp_scan_limit(scan_limit))
     matches: list[dict] = []
+    def _item_haystack(item: dict) -> str:
+        parts = [str(item.get(field) or "") for field in _SEARCH_FIELDS]
+        raw_tags = item.get("tags")
+        if isinstance(raw_tags, list):
+            parts.append(" ".join(str(t) for t in raw_tags if t))
+        return " ".join(parts).lower()
+
     for row in rows:
         item = hydrate_capture(vault_path, row)
-        haystack = " ".join(str(item.get(field) or "") for field in _SEARCH_FIELDS).lower()
+        haystack = _item_haystack(item)
         score = sum(1 for term in terms if term in haystack)
         if score:
             matches.append({**item, "score": score})
@@ -92,7 +99,7 @@ def search_captures(
     if used_fts and not matches:
         for row in repo.list_all(limit=_clamp_scan_limit(scan_limit)):
             item = hydrate_capture(vault_path, row)
-            haystack = " ".join(str(item.get(field) or "") for field in _SEARCH_FIELDS).lower()
+            haystack = _item_haystack(item)
             score = sum(1 for term in terms if term in haystack)
             if score:
                 matches.append({**item, "score": score})

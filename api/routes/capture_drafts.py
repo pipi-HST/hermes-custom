@@ -24,6 +24,8 @@ class CreateCaptureDraftRequest(BaseModel):
     instruction: str = Field(default="", max_length=20_000)
     source: str = Field(default="", max_length=4096)
     source_type: str = Field(default="", max_length=100)
+    folder_path: str = Field(default="Inbox", max_length=1000)
+    direct_save: Optional[bool] = None
 
 
 class CreateEditableCaptureDraftRequest(BaseModel):
@@ -56,6 +58,7 @@ class ReviseCaptureDraftRequest(BaseModel):
 
 class CommitCaptureDraftRequest(BaseModel):
     confirmation_token: str = Field(default="", max_length=200)
+    use_raw: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -87,12 +90,17 @@ def create_capture_draft_router(draft_repo: CaptureDraftRepo) -> APIRouter:
                 detail="local file capture is not allowed through the API",
             )
 
-        result = capture_bridge.capture_content(
-            content=body.content,
-            instruction=body.instruction,
-            source=body.source,
-            source_type=body.source_type,
-        )
+        kwargs: dict = {
+            "content": body.content,
+            "instruction": body.instruction,
+            "source": body.source,
+            "source_type": body.source_type,
+        }
+        if body.folder_path and body.folder_path != "Inbox":
+            kwargs["folder_path"] = body.folder_path
+        if body.direct_save is not None:
+            kwargs["direct_save"] = body.direct_save
+        result = capture_bridge.capture_content(**kwargs)
         return bridge_result_response(result)
 
     @router.post("/capture-drafts/editable")
@@ -173,11 +181,14 @@ def create_capture_draft_router(draft_repo: CaptureDraftRepo) -> APIRouter:
             object_id=draft_id,
             token=body.confirmation_token if body else "",
         )
-        result = capture_bridge.commit_capture_draft(
-            draft_id=draft_id,
-            confirmation_source="api",
-            token_verified=True,
-        )
+        commit_kwargs: dict = {
+            "draft_id": draft_id,
+            "confirmation_source": "api",
+            "token_verified": True,
+        }
+        if body and body.use_raw:
+            commit_kwargs["use_raw"] = True
+        result = capture_bridge.commit_capture_draft(**commit_kwargs)
         return bridge_result_response(result)
 
     return router

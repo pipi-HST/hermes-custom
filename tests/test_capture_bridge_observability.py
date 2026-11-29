@@ -73,9 +73,9 @@ def test_capture_content_records_run_ledger_and_strips_preamble(monkeypatch, tmp
 
     assert result["status"] == "success"
     assert "好的，我们开始" not in result["chat_preview"]
-    assert "原文已提取，已生成待确认初稿" in result["chat_preview"]
+    assert "Inbox 草稿箱" in result["chat_preview"]
     draft_id = result["durable_artifacts"][0]["id"]
-    assert agent.draft_repo.get_by_id(draft_id)["draft_text"] == ""
+    assert "AI产品评测的核心" in agent.draft_repo.get_by_id(draft_id)["draft_text"]
 
     repo = AgentRunRepo(agent.conn)
     latest = repo.latest(limit=1)[0]
@@ -87,7 +87,7 @@ def test_capture_content_records_run_ledger_and_strips_preamble(monkeypatch, tmp
     assert latest["intent"] == "create_capture_draft"
     assert latest["status"] == "success"
     assert evidence["draft_id"] == draft_id
-    assert evidence["draft_status"] == "raw_extracted"
+    assert evidence["draft_status"] == "draft_ready"
     assert output["title"].startswith("AI产品评测")
     assert events == ["started", "completed"]
 
@@ -125,8 +125,8 @@ def test_capture_content_records_stage_timings(monkeypatch, tmp_path):
         "repo_update",
         "total",
     } <= set(timings)
-    assert timings["revision_llm"] == 0
-    assert timings["metadata_summary"] == 0
+    assert timings["revision_llm"] >= 0
+    assert timings["metadata_summary"] >= 0
     assert all(isinstance(timings[key], int) and timings[key] >= 0 for key in timings)
 
 

@@ -74,6 +74,9 @@ def _card_embedding_text(row) -> str:
         parts.append(f"结论：{one_liner}")
     if arguments:
         parts.append(f"论点：{arguments}")
+    card_tags = payload.get("tags") if isinstance(payload.get("tags"), list) else []
+    if card_tags:
+        parts.append("标签：" + ", ".join(str(t) for t in card_tags if str(t).strip()))
     return "\n".join(parts)[:2000]
 
 

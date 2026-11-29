@@ -207,12 +207,41 @@ def create_library_router(
                 item_id,
                 body=body.body or "",
                 title=body.title,
+                summary=body.summary,
+                tags=body.tags,
                 folder_path=body.folder_path,
                 expected_revision=body.expected_revision,
                 background_tasks=background_tasks,
             )
             return {"ok": True, "item": result["item"]}
         raise HTTPException(status_code=400, detail=UNSUPPORTED_KIND_DETAIL)
+
+    @router.post("/library/items/capture/{item_id}/revert-to-draft")
+    def revert_capture_to_draft_route(item_id: str):
+        from bridge import capture_bridge
+
+        result = capture_bridge.revert_capture_to_draft(
+            item_id,
+            context=_context(),
+        )
+        if result.get("status") == "error":
+            errors = result.get("errors") or []
+            detail = str(errors[0] if errors else "退回草稿失败")
+            raise HTTPException(status_code=404 if "未找到" in detail else 400, detail=detail)
+        meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+        draft_id = str(meta.get("draft_id") or "")
+        item = None
+        if draft_id:
+            draft = draft_repo.get_by_id(draft_id)
+            if draft is not None:
+                item = draft_library_item(draft, conn=capture_repo.conn, full=True)
+        return {
+            "ok": True,
+            "draft_id": draft_id,
+            "reverted_capture_id": item_id,
+            "item": item,
+            "result": result,
+        }
 
     @router.delete("/library/items/{kind}/{item_id}")
     def delete_library_item(kind: str, item_id: str):
@@ -229,8 +258,15 @@ def create_library_router(
             row = capture_repo.get_by_id(item_id)
             if row is None:
                 raise HTTPException(status_code=404, detail="Library capture not found")
+            from db.embedding_repo import delete_fts_for_capture
+
             with transaction(capture_repo.conn):
                 dependencies = capture_dependencies(capture_repo.conn, item_id)
+                capture_repo.conn.execute(
+                    "DELETE FROM capture_embeddings WHERE capture_id = ?",
+                    (item_id,),
+                )
+                delete_fts_for_capture(capture_repo.conn, item_id)
                 capture_repo.conn.execute(
                     "UPDATE captures SET archived_at = ?, updated_at = ? "
                     "WHERE id = ?",

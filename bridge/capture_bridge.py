@@ -1,11 +1,16 @@
 """Capture Agent bridge."""
 from __future__ import annotations
+import inspect
 import json
 import re
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from agents.capture_agent import CaptureAgent, load_config
+from agents.capture_agent import (
+    CaptureAgent,
+    is_direct_verbatim_save_instruction,
+    load_config,
+)
 from bridge.ai_cancel import AIOperationCancelled
 from bridge.confirmation import confirmation_error
 from bridge.context import KnowledgeContext
@@ -52,18 +57,28 @@ def _clip_text_with_flag(text: str, limit: int) -> tuple[str, bool]:
 
 
 def _draft_saved_preview(result: dict, action: str) -> tuple[str, bool]:
+    capture_intent = result.get("capture_intent")
+    if isinstance(capture_intent, str):
+        try:
+            capture_intent = json.loads(capture_intent)
+        except json.JSONDecodeError:
+            capture_intent = {}
+    if not isinstance(capture_intent, dict):
+        capture_intent = {}
+    if capture_intent.get("fidelity_direct") or capture_intent.get("verbatim_direct"):
+        return _inbox_fidelity_draft_preview(result, capture_intent)
     if _is_full_text_draft(result):
         return _full_text_saved_preview(result, action)
     raw_title = result.get("title") or "无标题"
-    raw_summary = result.get("summary") or "完整草稿已保存在草稿区，等待你确认。"
+    raw_summary = result.get("summary") or "完整草稿已保存在网页端 Inbox 草稿箱。"
     title, title_truncated = _clip_text_with_flag(raw_title, 100)
     summary, summary_truncated = _clip_text_with_flag(raw_summary, 260)
     key_response, key_truncated = _clip_text_with_flag(_key_response_preview(result), 420)
-    header = f"已{action}草稿。\n\n标题：{title}\n\n重点回应：\n{key_response}\n\n总结：{summary}"
+    header = f"📥 已{action}预整理草稿并收入网页端「Inbox 草稿箱」。\n\n标题：{title}\n\n重点回应：\n{key_response}\n\n导读：{summary}"
     if result.get("status") == "draft_incomplete":
-        footer = "\n\n草稿还没生成完整，暂不能存库。回复「展开草稿」查看现有内容；回复「继续整理」或新的修改意见继续生成。"
+        footer = "\n\n草稿还没生成完整。回复「继续整理」或新的修改意见继续调整；也可到网页端「资料伴读 → Inbox」对照原文处理。"
     else:
-        footer = "\n\n完整草稿已保存。回复「展开草稿」查看全文；回复修改意见继续改；满意回复「存库」。"
+        footer = "\n\n当前为草稿态（暂未建检索索引，不污染知识库）。想改方向直接说；确认沉淀时请到网页端「资料伴读 → Inbox」点击「存入知识库」。"
     message, message_truncated = _clip_text_with_flag(f"{header}{footer}", PREVIEW_LIMIT)
     preview_truncated = any(
         [
@@ -74,6 +89,25 @@ def _draft_saved_preview(result: dict, action: str) -> tuple[str, bool]:
         ]
     )
     return message, preview_truncated
+
+
+def _inbox_fidelity_draft_preview(result: dict, capture_intent: dict) -> tuple[str, bool]:
+    title, title_truncated = _clip_text_with_flag(result.get("title") or "无标题", 100)
+    word_count = int(result.get("word_count") or len(str(result.get("draft_text") or "")))
+    polished = bool(result.get("polished") or capture_intent.get("fidelity_polished"))
+    action_label = "已保真润色并收入网页端「Inbox 草稿箱」" if polished else "已收入网页端「Inbox 草稿箱」"
+    detail_line = (
+        "已完成保真可读性润色与目录大纲（原始底稿已 100% 留存备份），暂未建检索索引、不污染正式知识库。"
+        if polished
+        else "已完整保留正文与原始底稿，暂未建检索索引、不污染正式知识库。"
+    )
+    message = (
+        f"📥 {action_label}：《{title}》（{word_count} 字）\n\n"
+        f"{detail_line}\n"
+        "请到网页端「资料伴读 → Inbox」精读，觉得值得沉淀时点击「存入知识库」即可自动补齐元数据、标签并建立检索索引。"
+    )
+    message, message_truncated = _clip_text_with_flag(message, PREVIEW_LIMIT)
+    return message, any([title_truncated, message_truncated])
 
 
 def _is_full_text_draft(result: dict) -> bool:
@@ -261,6 +295,20 @@ def _first_sentence(text: str) -> str:
 
 def _first_meaningful_chunk(draft_text: str) -> str:
     blocks = _preview_blocks(draft_text)
+    skip_toc_bullets = False
+    for block in blocks:
+        stripped = block.strip()
+        if stripped == "目录纲要":
+            skip_toc_bullets = True
+            continue
+        if skip_toc_bullets:
+            lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+            if lines and all(re.match(r"^[-*+]\s+", line) for line in lines):
+                continue
+            skip_toc_bullets = False
+        if _is_preview_heading(stripped):
+            continue
+        return stripped
     chunk = blocks[0] if blocks else ""
     return chunk or "暂无可预览正文。"
 
@@ -286,25 +334,43 @@ def capture_content(
     *,
     source: str = "",
     source_type: str = "",
+    folder_path: str = "Inbox",
+    direct_save: bool | None = None,
 ) -> dict:
-    """提取内容并生成可确认的草稿；不直接写入 Knowledge File 正式库。"""
+    """统一收件箱草稿收集：默认将材料做保真可读性润色后落入 Inbox 草稿（不建索引）；仅显式 direct_save=True 时才直存正式库。"""
     _, agent = _agent_from_context(context)
+    should_direct_save = bool(direct_save is True) and hasattr(agent, "capture_direct")
+    ledger_intent = "capture_direct" if should_direct_save else "create_capture_draft"
     return _run_capture_with_ledger(
         agent,
-        "create_capture_draft",
+        ledger_intent,
         {
             "content_length": len(content or ""),
             "content_preview": _clip_text(content or "", 120),
             "instruction": instruction,
             "source": source,
             "source_type": source_type,
+            "folder_path": folder_path,
+            "direct_save": should_direct_save,
         },
-        lambda: _capture_content(
-            agent,
-            content,
-            instruction,
-            source=source,
-            source_type=source_type,
+        lambda: (
+            _capture_direct_content(
+                agent,
+                content,
+                instruction,
+                source=source,
+                source_type=source_type,
+                folder_path=folder_path,
+            )
+            if should_direct_save
+            else _capture_content(
+                agent,
+                content,
+                instruction,
+                source=source,
+                source_type=source_type,
+                folder_path=folder_path,
+            )
         ),
     )
 
@@ -548,6 +614,247 @@ def _update_editable_capture_draft(
     )
 
 
+def _capture_direct_content(
+    agent,
+    content: str,
+    instruction: str = "",
+    *,
+    source: str = "",
+    source_type: str = "",
+    folder_path: str = "Inbox",
+) -> dict:
+    conn = getattr(getattr(agent, "repo", None), "conn", None) or getattr(
+        getattr(agent, "draft_repo", None),
+        "conn",
+        None,
+    )
+    write_jobs = KnowledgeWriteJobRepo(conn) if conn is not None else None
+    job_id = (
+        write_jobs.start(
+            intent="capture_direct",
+            object_type="capture",
+            object_id="",
+            payload={"folder_path": folder_path or "Inbox", "source": source},
+        )
+        if write_jobs
+        else ""
+    )
+    try:
+        if write_jobs:
+            write_jobs.mark_step(job_id, status="writing_file", step="capture_direct")
+        result = agent.capture_direct(
+            content,
+            instruction=instruction,
+            source_url=source,
+            source_type=source_type,
+            folder_path=folder_path or "Inbox",
+        )
+        if not isinstance(result, dict):
+            if write_jobs:
+                write_jobs.fail(job_id, step="capture_direct", error="直存返回空结果")
+            return error_envelope(
+                agent="capture",
+                intent="capture_direct",
+                error="内容直存失败：未返回结果",
+            )
+        if "error" in result:
+            hint = result.get("hint", "")
+            err_text = f"{result['error']}。{hint}".strip("。")
+            if write_jobs:
+                write_jobs.fail(job_id, step="capture_direct", error=err_text)
+            return error_envelope(
+                agent="capture",
+                intent="capture_direct",
+                error=err_text,
+                meta={
+                    "extraction_failed": bool(result.get("extraction_failed")),
+                    "failure": result.get("failure") if isinstance(result.get("failure"), dict) else {},
+                    "stage_timings_ms": result.get("stage_timings_ms", {}),
+                },
+            )
+        duplicate_state = result.get("duplicate_state", "")
+        if duplicate_state == "committed":
+            title = _clip_text(result.get("title") or "无标题", 100)
+            capture_id = result.get("committed_capture_id", "")
+            if write_jobs:
+                write_jobs.complete(job_id, file_path="", db_table="captures")
+            return success_envelope(
+                agent="capture",
+                intent="capture_direct",
+                chat_preview=(
+                    f"这份材料已在资料库中：《{title}》。\n\n"
+                    "无需重复入库，可以直接提问或去网页端「资料伴读」查看。"
+                ),
+                durable_artifacts=[
+                    artifact_ref(
+                        type="capture_note",
+                        id=capture_id,
+                        title=result.get("title", ""),
+                        status="already_committed",
+                    )
+                ],
+                meta={
+                    "direct_saved": True,
+                    "duplicate_state": duplicate_state,
+                    "draft_id": result.get("id", ""),
+                    "capture_id": capture_id,
+                    "title": result.get("title", ""),
+                    "stage_timings_ms": result.get("stage_timings_ms", {}),
+                },
+            )
+        if duplicate_state == "open":
+            title = _clip_text(result.get("title") or "无标题", 100)
+            draft_id = result.get("id", "")
+            if write_jobs:
+                write_jobs.complete(job_id, file_path="", db_table="capture_drafts")
+            return success_envelope(
+                agent="capture",
+                intent="create_capture_draft",
+                chat_preview=(
+                    f"这份材料已有一份待审整理稿：《{title}》。\n\n"
+                    "回复「存库」可直接落盘，或到网页端「资料伴读 → 待整理」查看。"
+                ),
+                durable_artifacts=[
+                    artifact_ref(
+                        type="capture_draft",
+                        id=draft_id,
+                        title=result.get("title", ""),
+                        status=result.get("status", ""),
+                    )
+                ],
+                next_actions=[
+                    next_action(
+                        label="存库",
+                        intent="commit_capture_draft",
+                        payload={"draft_id": draft_id},
+                        requires_confirmation=True,
+                    )
+                ],
+                meta={
+                    "duplicate_state": duplicate_state,
+                    "draft_id": draft_id,
+                    "title": result.get("title", ""),
+                    "draft_status": result.get("status", ""),
+                    "stage_timings_ms": result.get("stage_timings_ms", {}),
+                },
+            )
+
+        title = _clip_text(result.get("title") or "无标题", 100)
+        word_count = int(result.get("word_count") or 0)
+        summary = _clip_text(result.get("summary") or "", 260)
+        tags = list(result.get("tags") or [])
+        target_folder = str(result.get("folder_path") or folder_path or "Inbox")
+        capture_id = str(result.get("capture_id") or "")
+        polished = bool(result.get("polished"))
+        action_verb = "已保真润色并存入" if polished else "已存入"
+        lines = [f"✅ {action_verb}「{target_folder}」：《{title}》（{word_count} 字）"]
+        if summary:
+            lines.append(f"\n💡 核心导读：{summary}")
+        if tags:
+            lines.append(f"🏷️ 标签：{', '.join(tags)}")
+        tail_note = (
+            "\n已完成可读性润色、目录大纲与检索索引，原始底稿已留存备份，随时可提问或到网页端「资料伴读」对照原件精读。"
+            if polished
+            else "\n原文已无损归档并同步建好检索索引，随时可直接提问或到网页端「资料伴读」精读。"
+        )
+        lines.append(tail_note)
+        message = "\n".join(lines)
+
+        if write_jobs:
+            embedding = None
+            if capture_id and conn is not None:
+                embedding = conn.execute(
+                    """SELECT 1 FROM capture_embeddings
+                       WHERE capture_id = ? AND kind = 'identity'
+                         AND embedding IS NOT NULL
+                       LIMIT 1""",
+                    (capture_id,),
+                ).fetchone()
+            if capture_id and not embedding:
+                write_jobs.repair_needed(
+                    job_id,
+                    step="identity_embedding",
+                    error="identity embedding pending or failed",
+                    file_path=str(result.get("file_path") or ""),
+                    db_table="captures,capture_embeddings",
+                )
+            else:
+                write_jobs.complete(
+                    job_id,
+                    file_path=str(result.get("file_path") or ""),
+                    db_table="captures,capture_embeddings",
+                )
+
+        actions = []
+        if capture_id:
+            actions.append(
+                next_action(
+                    label="生成知识卡片",
+                    intent="synthesize_garden",
+                    payload={"capture_ids": [capture_id]},
+                    requires_confirmation=False,
+                )
+            )
+        library_postprocess = result.get("library_postprocess", {})
+        pipeline = (
+            library_postprocess.get("pipeline")
+            if isinstance(library_postprocess, dict) and isinstance(library_postprocess.get("pipeline"), dict)
+            else {}
+        )
+        warnings = [str(item) for item in pipeline.get("warnings") or []]
+        return success_envelope(
+            agent="capture",
+            intent="capture_direct",
+            chat_preview=message,
+            durable_artifacts=[
+                artifact_ref(
+                    type="raw_evidence",
+                    id=capture_id,
+                    title=result.get("title", ""),
+                    path=result.get("raw_path", ""),
+                    status="created",
+                ),
+                artifact_ref(
+                    type="capture_note",
+                    id=capture_id,
+                    title=result.get("title", ""),
+                    path=result.get("file_path", ""),
+                    status="created",
+                ),
+            ],
+            next_actions=actions,
+            warnings=warnings,
+            meta={
+                "direct_saved": True,
+                "polished": bool(result.get("polished")),
+                "draft_id": result.get("draft_id", ""),
+                "capture_id": capture_id,
+                "title": result.get("title", ""),
+                "summary": result.get("summary", ""),
+                "tags": tags,
+                "folder_path": target_folder,
+                "word_count": word_count,
+                "raw_path": result.get("raw_path", ""),
+                "file_path": result.get("file_path", ""),
+                "stage_timings_ms": result.get("stage_timings_ms", {}),
+                "library_postprocess": library_postprocess,
+            },
+        )
+    except AIOperationCancelled as exc:
+        if write_jobs:
+            write_jobs.fail(
+                job_id,
+                step=exc.stage or "capture_direct",
+                error=str(exc),
+                status="cancelled",
+            )
+        raise
+    except Exception as exc:
+        if write_jobs:
+            write_jobs.fail(job_id, step="capture_direct", error=str(exc))
+        raise
+
+
 def _capture_content(
     agent,
     content: str,
@@ -555,13 +862,24 @@ def _capture_content(
     *,
     source: str = "",
     source_type: str = "",
+    folder_path: str = "Inbox",
 ) -> dict:
-    result = agent.create_draft(
-        content,
-        instruction=instruction,
-        source_url=source,
-        source_type=source_type,
-    )
+    create_kwargs = {
+        "instruction": instruction,
+        "source_url": source,
+        "source_type": source_type,
+    }
+    try:
+        params = inspect.signature(agent.create_draft).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "folder_path" in params:
+        create_kwargs["folder_path"] = folder_path
+    if "generate_preview" in params:
+        create_kwargs["generate_preview"] = True
+    if "fidelity_polish" in params:
+        create_kwargs["fidelity_polish"] = True
+    result = agent.create_draft(content, **create_kwargs)
     if "error" in result:
         hint = result.get("hint", "")
         return error_envelope(
@@ -690,6 +1008,10 @@ def _capture_content(
             "title": result.get("title", ""),
             "word_count": result.get("word_count", 0),
             "draft_status": result.get("status", ""),
+            "polished": bool(
+                result.get("polished")
+                or (result.get("capture_intent") if isinstance(result.get("capture_intent"), dict) else {}).get("fidelity_polished")
+            ),
             "summary": result.get("summary", ""),
             "tags": result.get("tags", []),
             "capture_intent": result.get("capture_intent", {}),
@@ -904,6 +1226,7 @@ def commit_capture_draft(
     confirmation: str = "",
     confirmation_source: str = "agent",
     token_verified: bool = False,
+    use_raw: bool = False,
     context: KnowledgeContext | None = None,
 ) -> dict:
     """用户确认后将草稿写入 Knowledge File raw/ 和 captures/。"""
@@ -935,6 +1258,7 @@ def commit_capture_draft(
                 confirmation=confirmation,
                 confirmation_source=confirmation_source,
                 token_verified=token_verified,
+                use_raw=use_raw,
             )
             if result.get("status") == "error":
                 if write_jobs:
@@ -1069,9 +1393,25 @@ def _commit_capture_draft(
     confirmation: str = "",
     confirmation_source: str = "agent",
     token_verified: bool = False,
+    use_raw: bool = False,
 ) -> dict:
     if not draft_id:
         latest = agent.draft_repo.get_latest_open()
+        reading_fallback = _latest_uncommitted_reading_session_for_direct_save(agent, latest)
+        if reading_fallback is not None:
+            gate_err = confirmation_error(
+                "commit_capture_draft",
+                confirmation=confirmation,
+                confirmation_source=confirmation_source,
+                token_verified=token_verified,
+            )
+            if gate_err:
+                return error_envelope(
+                    agent="capture",
+                    intent="commit_capture_draft",
+                    error=gate_err,
+                )
+            return _capture_from_reading_session_to_draft(agent, reading_fallback)
         draft_id = latest["id"] if latest else ""
     if not draft_id:
         return error_envelope(
@@ -1098,7 +1438,7 @@ def _commit_capture_draft(
             intent="commit_capture_draft",
             error=review_error,
         )
-    result = agent.commit_draft(draft_id)
+    result = agent.commit_draft(draft_id, use_raw=True) if use_raw else agent.commit_draft(draft_id)
     if result is None:
         return error_envelope(
             agent="capture",
@@ -1162,6 +1502,8 @@ def _commit_capture_draft(
             "title": result.get("title", ""),
             "summary": result.get("summary", ""),
             "tags": result.get("tags", []),
+            "folder_path": result.get("folder_path", ""),
+            "folder_created": bool(result.get("folder_created")),
             "raw_path": result.get("raw_path", ""),
             "file_path": result.get("file_path", ""),
             "stage_timings_ms": result.get("stage_timings_ms", {}),
@@ -1197,4 +1539,135 @@ def refine_capture(
         "refine_capture",
         {"draft_id": draft_id, "instruction": instruction},
         lambda: _revise_capture_draft(agent, draft_id=draft_id, instruction=instruction),
+    )
+
+
+def _norm_iso_ts(value: object) -> str:
+    return str(value or "").strip().replace(" ", "T")[:19]
+
+
+def _latest_uncommitted_reading_session_for_direct_save(agent, latest_draft: dict | None) -> dict | None:
+    conn = getattr(agent, "conn", None)
+    if conn is None or not hasattr(agent, "capture_direct"):
+        return None
+    try:
+        from db.reading_repo import ReadingRepo
+
+        session = ReadingRepo(conn).get_latest_active()
+    except Exception:
+        return None
+    if not session:
+        return None
+    if session.get("committed_artifact_id") or session.get("source_type") == "capture":
+        return None
+    meta = session.get("meta_json") if isinstance(session.get("meta_json"), dict) else (session.get("meta") if isinstance(session.get("meta"), dict) else {})
+    has_material = bool(
+        str(session.get("source_url") or "").strip()
+        or str(meta.get("extracted_text") or "").strip()
+        or str(meta.get("file_ref") or "").strip()
+        or str(meta.get("image_ref") or "").strip()
+    )
+    if not has_material:
+        return None
+    if latest_draft is not None:
+        if _norm_iso_ts(session.get("updated_at")) <= _norm_iso_ts(latest_draft.get("updated_at")):
+            return None
+    return session
+
+
+def _capture_from_reading_session_to_draft(agent, session: dict) -> dict:
+    meta = session.get("meta_json") if isinstance(session.get("meta_json"), dict) else (session.get("meta") if isinstance(session.get("meta"), dict) else {})
+    source_url = str(session.get("source_url") or "").strip()
+    cached_text = str(meta.get("extracted_text") or "").strip()
+    file_ref = str(meta.get("file_ref") or "").strip()
+    image_ref = str(meta.get("image_ref") or "").strip()
+    content = cached_text or source_url or file_ref or image_ref
+    source_type = "wechat_article" if "mp.weixin.qq.com" in source_url else (
+        "xiaohongshu" if ("xhslink.com" in source_url or "xiaohongshu.com" in source_url) else (
+            "link" if source_url else ""
+        )
+    )
+    result = _capture_content(
+        agent,
+        content,
+        "",
+        source=source_url,
+        source_type=source_type,
+        folder_path="Inbox",
+    )
+    if result.get("status") == "success":
+        draft_id = str((result.get("meta") or {}).get("draft_id") or "")
+        conn = getattr(agent, "conn", None)
+        if conn is not None and draft_id:
+            try:
+                from db.reading_repo import ReadingRepo
+
+                ReadingRepo(conn).update_session(session["id"], committed_artifact_id=draft_id)
+            except Exception:
+                pass
+    return result
+
+
+def capture_latest_reading_session_to_draft(
+    context: KnowledgeContext | None = None,
+) -> dict:
+    """将最近的临时伴读会话（如微信裸链接速览）转为 Inbox 保真润色草稿。"""
+    _, agent = _agent_from_context(context)
+    latest = agent.draft_repo.get_latest_open()
+    session = _latest_uncommitted_reading_session_for_direct_save(agent, latest)
+    if session is None:
+        return error_envelope(
+            agent="capture",
+            intent="create_capture_draft",
+            error="没有找到待收入草稿箱的伴读材料，请先发送链接或文本。",
+        )
+    return _run_capture_with_ledger(
+        agent,
+        "create_capture_draft",
+        {"reading_session_id": session.get("id", "")},
+        lambda: _capture_from_reading_session_to_draft(agent, session),
+    )
+
+
+def revert_capture_to_draft(
+    capture_id: str,
+    context: KnowledgeContext | None = None,
+) -> dict:
+    """将已入库的知识库文稿退回 Inbox 草稿，并清除其向量与 FTS 检索索引。"""
+    _, agent = _agent_from_context(context)
+    return _run_capture_with_ledger(
+        agent,
+        "revert_capture_to_draft",
+        {"capture_id": capture_id},
+        lambda: _revert_capture_to_draft(agent, capture_id),
+    )
+
+
+def _revert_capture_to_draft(agent, capture_id: str) -> dict:
+    result = agent.revert_capture_to_draft(capture_id)
+    if result is None:
+        return error_envelope(
+            agent="capture",
+            intent="revert_capture_to_draft",
+            error=f"未找到知识库文稿：{capture_id}",
+        )
+    draft_id = str(result.get("draft_id") or "")
+    title = str(result.get("title") or "未命名草稿")
+    return success_envelope(
+        agent="capture",
+        intent="revert_capture_to_draft",
+        chat_preview=f"已将《{title}》退回 Inbox 草稿箱，并移除其知识库检索索引。",
+        durable_artifacts=[
+            artifact_ref(
+                type="capture_draft",
+                id=draft_id,
+                title=title,
+                status="draft_ready",
+            )
+        ],
+        meta={
+            "draft_id": draft_id,
+            "reverted_capture_id": capture_id,
+            "title": title,
+        },
     )

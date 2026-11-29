@@ -1,17 +1,17 @@
 ---
 status: current
 owner: knowledge-service
-last_verified: 2026-11-23
-verified_against: "9e5c752 (hermes-custom) / 115bd27 (hermes-agent-main)"
+last_verified: 2026-11-29
+verified_against: "hermes-custom main / hermes-agent-main main"
 ---
 
 # Hermes Knowledge Architecture
 
 > 状态：current
 >
-> 最后核对：2026-11-23
+> 最后核对：2026-11-29
 >
-> 对应代码：`hermes-custom` `9e44c73` + 2026-11-23 工作区
+> 对应代码：`hermes-custom` `main` + `hermes-agent-main` `main`
 
 ## 1. 职责边界
 
@@ -132,16 +132,21 @@ Runtime 的 envelope 工具统一通过 `bridge/result_envelope.py` 返回结果
    - 伴读增强草稿绑定生成时的资料笔记版本；源文件变更后必须重新生成草稿。替换正文前先保存并登记备份。
    - 专题改名先在 `knowledge_write_jobs` 持久化待处理资料 ID，再改写文件。数据库事务与阶段标记一起提交；重试确认文件已经改名后会补齐索引，不回写用户后来编辑的正文。进程锁释放后，队列 worker 会重新认领被中断的作业。
 
-### 5.1 一次 Capture commit 实际做什么
+### 5.1 Capture 入库、自动分拣与标签同步实际做什么
 
-用户确认 `commit_capture_draft` 后，`bridge/capture_bridge.py` 会同步完成：
-
-1. 写 `_archive/raw/<slug>.md` 和 `captures/<slug>.md`；
-2. 写 `captures` 行与 identity embedding；
-3. 对长文运行 Library 后处理：生成/重写 `## 目录纲要`、重建 section embedding、刷新 `capture_metadata` 和 FTS；
-4. 返回一个 `next_action` “生成知识卡片”，但**不会**自动创建 Garden Card、Theme View 或 pending question。
-
-所以“存一条笔记”仍会同步改写正文目录和索引，但不会连锁创建别的持久知识对象。卡片/主题必须由后续独立动作确认。后处理失败会让 commit 返回错误，不会留下“文件已写、索引静默缺失”的成功假象。
+1. **微信纯裸链接（无任何附言）→ 先速览后按需收进 `Inbox` 保真草稿**：
+   - 路由到 `reading_bridge.start_reading_session` 只读提取正文并返回 3 条核心速览（不落盘、零污染）；用户随后回复「存一下 / 存库」时调用 `create_draft` 做保真可读性润色并落入网页端 `待整理 (Inbox)` 草稿箱。
+2. **微信收集边界（草稿箱与正式知识库分离）**：
+   - 微信端发链接+收集指令、PDF/Word/图片 OCR/语音/文字摘录均先经 `CaptureAgent` 执行**保真可读性润色 + 建目录大纲**（带 `_preserve_fidelity_polished_body` 防删减回退护栏，原件归档留底），暂存 `capture_drafts`（归属 `Inbox`，暂不建检索索引）。
+3. **网页端审阅入库与 AI 自动分拣目录**：
+   - 在网页端 `待整理 (Inbox)` 点击 **「存入知识库」**（或新建页点击 **「直接入库」**），`CaptureAgent._commit_claimed_draft` 在单次 `Summarizer.summarize(..., existing_folders=...)` 调用中同步产出标题、摘要、标签及**非 `Inbox` 目标专题目录**（优先匹配已有专题，无匹配则自动新建并注册到 `.hermes/knowledge_folders.json`，离线时走确定性兜底），落盘 `captures/<slug>.md` 并同步建立 `capture_metadata`、identity/section embedding 与 FTS5 索引。
+   - 伴读助手与「专题输出」回答点击 **「存为笔记」** 时，`reading_bridge._commit_independent_note` 同样执行非 `Inbox` 专题自动归类，一步直存落库。
+   - 网页端仅在存在独立 AI 提纯稿时展示 `[知识库整理稿 | 保真草稿]` 切换，不暴露未润色原始底稿。
+4. **标签全链路同步与卡片标签联动**：
+   - 在网页端原地修改文稿 `#标签` 时，`api/routes/captures.py` 在写回 Markdown frontmatter 的同一事务内同步刷新 `capture_metadata`、`capture_embeddings`（`identity` `index_text`）与 `capture_search_fts`，并由 `bridge/knowledge_search.py` 与 `bridge/library_view.py` 纳入标签检索。
+   - 知识卡片（`garden_cards`）默认动态继承来源文稿标签（支持在卡片抽屉独立编辑覆盖并同步卡片向量文本），卡片页提供可搜索 `#标签` 浮层筛选。
+5. **安全删除与引用解绑**：
+   - `_garden_card_references` 与 `_garden_card_count` 均排除 `status = 'archived'` 的已归档卡片；`DELETE /api/knowledge/library/items/{kind}/{item_id}/permanent` 支持 `detach_references=true`（网页端用户确认后自动解绑活跃卡片的来源指针、完整保留卡片本体并清理文档与索引；未传参的裸 API 默认仍维持 `409` 防误删契约）。
 
 ### 5.2 Agent Result Envelope 的适用范围
 
